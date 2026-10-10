@@ -7,6 +7,9 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) mod authz;
+pub mod failover;
+
 use plugin_toolkit::mount_recover;
 use plugin_toolkit::orca_async;
 use plugin_toolkit::prelude::*;
@@ -621,7 +624,10 @@ const MAX_UNMOUNT_LAYERS: u32 = 16;
 ///
 /// Returns `(mountpoint, layers_popped, outcome)`; `layers_popped` is reported
 /// even on failure so a partial drain stays visible.
-async fn drain_mountpoint(mp: String, umount_flag: &str) -> (String, u32, Result<(), String>) {
+pub(crate) async fn drain_mountpoint(
+    mp: String,
+    umount_flag: &str,
+) -> (String, u32, Result<(), String>) {
     let mut popped = 0u32;
     loop {
         // Re-read the mount table each pass. This is the authoritative answer to
@@ -1315,6 +1321,10 @@ impl StorageBackend for NfsBackend {
         })
     }
 }
+
+/// Called from the `[[bin]]` so the linker keeps this rlib's `#[orca_tool]`
+/// inventory ([`failover`]).
+pub fn link_anchor() {}
 
 /// Register the nfs storage backend with the process-global `storage` registry.
 /// Called once at daemon startup. Idempotent — re-registering replaces by name.

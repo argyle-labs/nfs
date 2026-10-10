@@ -97,3 +97,48 @@ of the old server after a switch, and the switch script silently skipped it.
 leftovers with `umount -l`. Any switch that only handles the happy-path client
 set leaves the wedged ones behind — enumerate from `/proc`, not from a tool that
 may be absent.
+
+---
+
+## Implemented: `nfs.failover` / `nfs.failback` (§1, §3, §4)
+
+`src/failover.rs` implements the planned NFS switch on one client host; orca
+sequences hosts and guests. The SMB/CIFS half of #33 is a separate slice.
+
+| Tool | Mutates | Purpose |
+|---|---|---|
+| `nfs.server-health --server S --mountpoint P` | no | Timed **read-only** probe (no write) on its own thread. Returns a stamped sample: `healthy` / `wedged` / `down` / `unknown`. |
+| `nfs.replica-evidence --server S --path P` | no | Run **on the target server**: stamped entry count and newest-entry age of an export. |
+| `nfs.failover --from A --to B` + `evidence` | yes | Plans and (with `--execute`) runs the switch. |
+| `nfs.failback …` + `allowFailback` + `healthSamples` | yes | Same switch back to the primary. |
+
+Guarantees:
+
+- **Dry-run by default**; without `--execute` the plan is returned and nothing runs.
+- **Admin only.** `failover` and `failback` require the `admin` role before
+  any planning, so a dry run needs admin as well.
+- **Planned, never automatic.** The plugin does not fail over on its own.
+- **Evidence is bound and fresh.** Every export the switch moves needs a
+  `replica-evidence` result from `--to` (matched by name or address) for that
+  export, at most 15 minutes old, non-empty, with its newest entry within 24h.
+- **Failback needs continuous health.** `server-health` samples of the primary
+  must all be `healthy`, cover the window (default 600s), have no gap over 120s,
+  and end within the last 120s.
+- **Nothing is stranded.** A mount of `--from` in `/proc/mounts` that is neither
+  in the map nor a pinned consumer makes the plan refuse.
+- **Every layer.** Leftover mountpoints are drained of all stacked layers; the
+  verify step requires every remaining layer at each mountpoint to come from
+  `--to`, and no mount of `--from` anywhere.
+- **Pinned consumers** accept only `pct|systemctl|docker stop|start <target>`
+  for one target.
+- **Server identity** matches host names and addresses (resolved off-thread),
+  so `--from 10.0.0.10` covers a map written with `willow`.
+- **Map writes are atomic** (sibling temp file, fsync, rename; mode kept), after
+  a timestamped `<map>.orca-failover.<unix>.bak` copy.
+- **Rollback.** Any failed step restores the map from that backup, restarts
+  autofs, and starts every pinned consumer. The output lists completed steps,
+  rollback actions, and rollback errors.
+
+Order: stop pinned consumers → back up and rewrite the map → drain leftovers →
+`systemctl restart autofs` (§2: reload does not re-read direct maps) → mount
+pinned binds on the target → start consumers → verify.
