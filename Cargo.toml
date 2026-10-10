@@ -19,9 +19,8 @@ crate-type = ["rlib"]
 name = "nfs"
 path = "src/main.rs"
 
-# nfs is a BACKEND-ONLY orca plugin: it carries zero `#[orca_tool]`s and instead
-# registers a `storage` StorageBackend, served as a subprocess `[[bin]]` over the
-# orca socket (`plugin_toolkit::serve_storage_plugin!`). Per
+# nfs registers a `storage` StorageBackend plus the `nfs.` failover
+# capabilities core calls (`src/failover.rs`), served as a subprocess `[[bin]]` over the orca socket. Per
 # [[feedback-plugin-toolkit-only-no-exceptions]] it reaches the whole orca
 # system — infra AND the `storage` domain (`plugin_toolkit::storage`) — through
 # `plugin-toolkit` alone.

@@ -97,3 +97,43 @@ of the old server after a switch, and the switch script silently skipped it.
 leftovers with `umount -l`. Any switch that only handles the happy-path client
 set leaves the wedged ones behind — enumerate from `/proc`, not from a tool that
 may be absent.
+
+---
+
+## Implemented: backend capabilities for core's `mount_converge` (§1, §3)
+
+Core owns the failover: it elects the source, rewrites the autofs map, and
+sequences hosts. `src/failover.rs` provides only the NFS steps it delegates.
+SMB lives in the `smb` plugin.
+
+| Tool | Runs on | Mutates | Purpose |
+|---|---|---|---|
+| `nfs.target-evidence --export P` | target server | no | Is `P` in this node's export table, non-empty, newest entry within 24h. Returns `ready` plus `reasons`. |
+| `nfs.server-health --source H:/P --mountpoint M` | client | no | Timed **read-only** probe, then requires every NFS layer at `M` to come from `H:/P`. Returns `healthy` / `wedged` / `down` / `unknown`. |
+| `nfs.consumer-remount --mountpoint M --from A:/P --to B:/P` + `consumers` | client | yes | Moves a pinned mount around the consumers that bind it at start. |
+
+What core calls, in order, for a failover from A to B:
+
+1. `nfs.target-evidence` on B for every export that moves; stop unless `ready`.
+2. Rewrite the autofs map entries itself, drain leftovers, restart autofs.
+3. `nfs.consumer-remount` on each client, per pinned mountpoint.
+4. `nfs.server-health` against B for each moved mountpoint.
+
+Guarantees:
+
+- **Evidence comes from the target.** Core calls `target-evidence` on B; no
+  caller supplies it.
+- **Unresolvable hosts refuse.** Names are compared by resolved address
+  (`10.0.0.10` and `willow` are one server); a failed lookup is an error.
+- **Source-checked health.** A mountpoint served by anything but the named
+  source is an error, never a sample.
+- **consumer-remount** is admin-only (dry runs too) and dry-run unless
+  `--execute`. It refuses when the mountpoint is mounted from anything but
+  `--from`, or when `--from` and `--to` are one server. It records which
+  consumers are running, stops only those, drains every layer, mounts `--to`
+  (`--vers 4` → `-t nfs4`, `--vers 3` → `-t nfs -o vers=3`), verifies the
+  source and a read, and starts them again. Any failure unmounts the target,
+  remounts `--from`, starts the consumers that were running, and returns an
+  error listing completed steps, rollback actions, and rollback errors.
+- **Consumers** are `{kind: pct|systemd|docker, id}`; the id must be a single
+  target (digits for `pct`).
