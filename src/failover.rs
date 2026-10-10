@@ -43,7 +43,13 @@ pub const DEFAULT_FAILBACK_WINDOW_SECS: u64 = 10 * 60;
 /// Largest gap between health samples that still counts as continuous.
 pub const MAX_SAMPLE_GAP_SECS: u64 = 120;
 
-const NFS_FSTYPES: &[&str] = &["nfs", "nfs4"];
+/// Network filesystem types a switch moves. SMB clients report `cifs` (or
+/// `smb3`); both are failed over in place, SMB to SMB and NFS to NFS.
+const NET_FSTYPES: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs"];
+
+/// Options for re-mounting a pinned SMB bind on the target: SMB 3.1.1 and the
+/// fleet's credentials file.
+pub const PINNED_CIFS_OPTIONS: &str = "vers=3.1.1,soft,credentials=/root/.orca-smb.cred";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -207,8 +213,22 @@ impl Resolved {
     }
 }
 
-/// Server host of an NFS source (`host:/path` or `[v6]:/path`).
+/// SMB source body after its prefix: `//host/share` (mount table) or
+/// `://host/share` (autofs map).
+fn smb_rest(source: &str) -> Option<(&str, &str)> {
+    let rest = source
+        .strip_prefix("://")
+        .or_else(|| source.strip_prefix("//"))?;
+    let (host, share) = rest.split_once('/')?;
+    (!host.is_empty() && !share.is_empty()).then_some((host, share))
+}
+
+/// Server host of a network source: NFS `host:/path` / `[v6]:/path`, or SMB
+/// `//host/share` / `://host/share`.
 fn source_host(source: &str) -> Option<&str> {
+    if let Some((host, _)) = smb_rest(source) {
+        return Some(host.trim_start_matches('[').trim_end_matches(']'));
+    }
     if let Some(rest) = source.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
         return tail.starts_with(":/").then_some(host);
@@ -219,6 +239,34 @@ fn source_host(source: &str) -> Option<&str> {
 
 fn source_path(source: &str) -> &str {
     source.find(":/").map_or(source, |i| &source[i + 1..])
+}
+
+/// The evidence key for a source: the NFS export path, or `smb:<share>`.
+fn export_key(source: &str) -> String {
+    match smb_rest(source) {
+        Some((_, share)) => format!("smb:{}", share.split('/').next().unwrap_or(share)),
+        None => source_path(source).trim_end_matches('/').to_string(),
+    }
+}
+
+/// `source` re-pointed at `host`, keeping its syntax.
+fn relocate(source: &str, host: &str) -> String {
+    let h = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match smb_rest(source) {
+        Some((_, share)) => {
+            let prefix = if source.starts_with("://") {
+                "://"
+            } else {
+                "//"
+            };
+            format!("{prefix}{h}/{share}")
+        }
+        None => with_host(source_path(source), host),
+    }
 }
 
 fn with_host(path: &str, host: &str) -> String {
@@ -411,12 +459,46 @@ pub fn check_failback(
 pub struct PinnedConsumer {
     pub name: String,
     pub mountpoint: String,
-    /// Export path on the server (`/mnt/user/data`).
+    /// NFS export path (`/mnt/user/data`), or the SMB share name (`data`).
     pub export: String,
+    /// `nfs` (default) or `cifs`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
     /// `["pct","stop",ID]`, `["systemctl","stop",UNIT]` or `["docker","stop",NAME]`.
     pub stop: Vec<String>,
     /// The matching start command for the same target.
     pub start: Vec<String>,
+}
+
+fn default_protocol() -> String {
+    "nfs".into()
+}
+
+impl PinnedConsumer {
+    fn is_cifs(&self) -> bool {
+        self.protocol == "cifs"
+    }
+
+    fn export_key(&self) -> String {
+        if self.is_cifs() {
+            format!("smb:{}", self.export)
+        } else {
+            self.export.trim_end_matches('/').to_string()
+        }
+    }
+
+    fn source_on(&self, host: &str) -> String {
+        if self.is_cifs() {
+            let h = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            format!("//{h}/{}", self.export)
+        } else {
+            with_host(&self.export, host)
+        }
+    }
 }
 
 fn safe_target(tool: &str, t: &str) -> bool {
@@ -461,13 +543,42 @@ pub fn validate_pinned(c: &PinnedConsumer) -> Result<()> {
     if stop != start {
         bail!("pinned '{}': stop and start name different targets", c.name);
     }
-    for (what, p) in [("mountpoint", &c.mountpoint), ("export", &c.export)] {
-        if !p.starts_with('/') || p.split('/').any(|s| s == "..") || p.chars().any(char::is_control)
-        {
-            bail!("pinned '{}': {what} '{p}' must be an absolute path", c.name);
-        }
+    let abs = |p: &str| {
+        p.starts_with('/') && !p.split('/').any(|s| s == "..") && !p.chars().any(char::is_control)
+    };
+    if !abs(&c.mountpoint) {
+        bail!(
+            "pinned '{}': mountpoint '{}' must be an absolute path",
+            c.name,
+            c.mountpoint
+        );
     }
-    Ok(())
+    match c.protocol.as_str() {
+        "nfs" if !abs(&c.export) => {
+            bail!(
+                "pinned '{}': export '{}' must be an absolute path",
+                c.name,
+                c.export
+            )
+        }
+        "cifs"
+            if c.export.is_empty()
+                || !c.export.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '$')
+                }) =>
+        {
+            bail!(
+                "pinned '{}': share '{}' must be a bare share name",
+                c.name,
+                c.export
+            )
+        }
+        "nfs" | "cifs" => Ok(()),
+        other => bail!(
+            "pinned '{}': protocol must be nfs or cifs, got '{other}'",
+            c.name
+        ),
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -568,10 +679,10 @@ pub fn rewrite_map(
             Some(h) if is_entry && resolved.same(h, from) => {
                 let at = body.rfind(location).unwrap_or(body.len());
                 out.push_str(&body[..at]);
-                out.push_str(&with_host(source_path(location), to));
+                out.push_str(&relocate(location, to));
                 out.push_str(&line[body.len()..]);
                 moved.push(fields[0].to_string());
-                exports.insert(source_path(location).trim_end_matches('/').to_string());
+                exports.insert(export_key(location));
             }
             _ => out.push_str(line),
         }
@@ -583,7 +694,7 @@ pub fn rewrite_map(
 pub fn leftovers_of(mounts: &[Mount], server: &str, resolved: &Resolved) -> Vec<Leftover> {
     let mut by_mp: BTreeMap<&str, u32> = BTreeMap::new();
     for m in mounts {
-        if NFS_FSTYPES.contains(&m.fstype.as_str())
+        if NET_FSTYPES.contains(&m.fstype.as_str())
             && source_host(&m.device).is_some_and(|h| resolved.same(h, server))
         {
             *by_mp.entry(&m.mountpoint).or_default() += m.layers.max(1);
@@ -606,6 +717,7 @@ pub struct SwitchInput<'a> {
     pub mounts: &'a [Mount],
     pub pinned: &'a [PinnedConsumer],
     pub mount_options: &'a str,
+    pub cifs_mount_options: &'a str,
     pub resolved: &'a Resolved,
     /// Unix seconds; stamps the map backup name.
     pub now: u64,
@@ -654,11 +766,7 @@ pub fn plan_switch(i: &SwitchInput<'_>) -> Result<SwitchPlan> {
             i.map_path
         );
     }
-    exports.extend(
-        i.pinned
-            .iter()
-            .map(|c| c.export.trim_end_matches('/').to_string()),
-    );
+    exports.extend(i.pinned.iter().map(PinnedConsumer::export_key));
 
     let mut steps: Vec<Step> = i
         .pinned
@@ -686,14 +794,19 @@ pub fn plan_switch(i: &SwitchInput<'_>) -> Result<SwitchPlan> {
         });
     }
     for c in i.pinned {
+        let (fstype, opts) = if c.is_cifs() {
+            ("cifs", i.cifs_mount_options)
+        } else {
+            ("nfs4", i.mount_options)
+        };
         steps.push(Step::Run {
             argv: argv(&[
                 "mount",
                 "-t",
-                "nfs4",
+                fstype,
                 "-o",
-                i.mount_options,
-                &with_host(&c.export, i.to),
+                opts,
+                &c.source_on(i.to),
                 &c.mountpoint,
             ]),
         });
@@ -953,6 +1066,9 @@ fn default_window() -> u64 {
 fn default_options() -> String {
     PINNED_MOUNT_OPTIONS.to_string()
 }
+fn default_cifs_options() -> String {
+    PINNED_CIFS_OPTIONS.to_string()
+}
 
 #[derive(
     plugin_toolkit::clap::Args,
@@ -990,6 +1106,10 @@ pub struct SwitchArgs {
     #[arg(long, default_value = PINNED_MOUNT_OPTIONS)]
     #[serde(default = "default_options")]
     pub mount_options: String,
+    /// Options for re-mounting pinned SMB binds on the target.
+    #[arg(long, default_value = PINNED_CIFS_OPTIONS)]
+    #[serde(default = "default_cifs_options")]
+    pub cifs_mount_options: String,
     /// Run the plan. Without it the call returns the plan only.
     #[arg(long)]
     #[serde(default)]
@@ -1067,6 +1187,7 @@ async fn prepare(a: &SwitchArgs, now: u64) -> Result<(SwitchPlan, Resolved)> {
         mounts: &mounts,
         pinned: &a.pinned,
         mount_options: &a.mount_options,
+        cifs_mount_options: &a.cifs_mount_options,
         resolved: &resolved,
         now,
     })?;
@@ -1147,17 +1268,26 @@ pub struct EvidenceArgs {
     /// Exported path to measure, on this server.
     #[arg(long)]
     pub path: String,
+    /// SMB share name served from `path`; the evidence is then keyed `smb:<share>`.
+    #[arg(long)]
+    #[serde(default)]
+    pub share: Option<String>,
 }
 
 /// **Measure an export for failover** (read-only). Run on the target server;
 /// pass the result to `nfs.failover` / `nfs.failback` as `evidence`.
 #[orca_tool(domain = "nfs", verb = "replica-evidence")]
 async fn nfs_replica_evidence(args: EvidenceArgs, _ctx: &ToolCtx) -> Result<TargetEvidence> {
-    off_thread(PROBE_TIMEOUT, move || {
+    let mut e = off_thread(PROBE_TIMEOUT, move || {
         measure_target(&args.server, Path::new(&args.path), SystemTime::now())
+            .map(|e| (e, args.share))
     })
     .await
-    .context("measuring the export timed out")?
+    .context("measuring the export timed out")??;
+    if let Some(share) = e.1 {
+        e.0.export = format!("smb:{share}");
+    }
+    Ok(e.0)
 }
 
 #[derive(
@@ -1246,6 +1376,7 @@ mod tests {
             name: "jellyfin".into(),
             mountpoint: "/mnt/pinned".into(),
             export: "/mnt/user/media".into(),
+            protocol: "nfs".into(),
             stop: argv(&["pct", "stop", "113"]),
             start: argv(&["pct", "start", "113"]),
         }
@@ -1261,6 +1392,7 @@ mod tests {
             mounts,
             pinned: pins,
             mount_options: "soft",
+            cifs_mount_options: "vers=3.1.1",
             resolved: &r,
             now: 1000,
         })
@@ -1394,6 +1526,7 @@ mod tests {
             mounts: &[],
             pinned: &[],
             mount_options: "soft",
+            cifs_mount_options: "vers=3.1.1",
             resolved: &r,
             now: 0,
         })
@@ -1608,6 +1741,7 @@ mod tests {
             mounts: &f.table.borrow(),
             pinned: &[pinned()],
             mount_options: "soft",
+            cifs_mount_options: "vers=3.1.1",
             resolved: &r,
             now: 1000,
         })
@@ -1721,6 +1855,7 @@ mod tests {
             map_path: "/nonexistent/dir/auto.orca".into(),
             pinned: Vec::new(),
             mount_options: default_options(),
+            cifs_mount_options: default_cifs_options(),
             execute: false,
         }
     }
@@ -1743,6 +1878,92 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!err.to_string().contains("admin role required"), "{err}");
+    }
+
+    fn cifs_mount(device: &str, mp: &str) -> Mount {
+        Mount {
+            fstype: "cifs".into(),
+            ..mount(device, mp)
+        }
+    }
+
+    const SMB_MAP: &str = "\
+/mnt/data -fstype=cifs,vers=3.1.1,credentials=/root/.orca-smb.cred ://willow/data
+/mnt/nfsdata -fstype=nfs4 10.0.0.10:/mnt/user/data
+/mnt/elsewhere -fstype=cifs ://other/media
+";
+
+    #[test]
+    fn smb_sources_parse_and_relocate() {
+        assert_eq!(source_host("//10.0.0.10/data"), Some("10.0.0.10"));
+        assert_eq!(source_host("://willow/data"), Some("willow"));
+        assert_eq!(source_host("//willow"), None);
+        assert_eq!(export_key("//willow/data/sub"), "smb:data");
+        assert_eq!(export_key("willow:/mnt/user/data/"), "/mnt/user/data");
+        assert_eq!(relocate("://willow/data", "maple"), "://maple/data");
+        assert_eq!(relocate("//willow/data", "fd00::2"), "//[fd00::2]/data");
+    }
+
+    #[test]
+    fn smb_and_nfs_map_entries_move_together_in_place() {
+        let (out, moved, exports) = rewrite_map(SMB_MAP, "willow", "maple", &resolved());
+        assert_eq!(moved, ["/mnt/data", "/mnt/nfsdata"]);
+        assert!(out.contains(" ://maple/data\n"));
+        assert!(out.contains(" maple:/mnt/user/data\n"));
+        assert!(out.contains("://other/media"));
+        assert_eq!(
+            exports.into_iter().collect::<Vec<_>>(),
+            ["/mnt/user/data", "smb:data"]
+        );
+    }
+
+    #[test]
+    fn smb_leftovers_and_pinned_smb_consumer() {
+        let mounts = [
+            cifs_mount("//10.0.0.10/media", "/mnt/media"),
+            cifs_mount("//willow/media", "/mnt/media"),
+        ];
+        let pin = PinnedConsumer {
+            name: "jellyfin".into(),
+            mountpoint: "/mnt/media".into(),
+            export: "media".into(),
+            protocol: "cifs".into(),
+            stop: argv(&["pct", "stop", "113"]),
+            start: argv(&["pct", "start", "113"]),
+        };
+        let r = resolved();
+        let plan = plan_switch(&SwitchInput {
+            from: "willow",
+            to: "maple",
+            map_path: "/etc/auto.orca",
+            map_text: "",
+            mounts: &mounts,
+            pinned: std::slice::from_ref(&pin),
+            mount_options: "soft",
+            cifs_mount_options: "vers=3.1.1,credentials=/root/.orca-smb.cred",
+            resolved: &r,
+            now: 1,
+        })
+        .unwrap();
+        assert_eq!(plan.leftovers[0].layers, 2);
+        assert!(plan.exports.contains("smb:media"));
+        let d: Vec<_> = plan.steps.iter().map(describe).collect();
+        assert!(d.contains(&"mount -t cifs -o vers=3.1.1,credentials=/root/.orca-smb.cred //maple/media /mnt/media".to_string()), "{d:?}");
+    }
+
+    #[test]
+    fn cifs_pinned_export_must_be_a_share_name() {
+        let mut c = pinned();
+        c.protocol = "cifs".into();
+        c.export = "media".into();
+        assert!(validate_pinned(&c).is_ok());
+        for bad in ["/mnt/user/media", "a b", "", "x;y"] {
+            c.export = bad.into();
+            assert!(validate_pinned(&c).is_err(), "{bad}");
+        }
+        c.protocol = "s3".into();
+        c.export = "media".into();
+        assert!(validate_pinned(&c).is_err());
     }
 
     #[tokio::test]

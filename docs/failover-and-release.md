@@ -102,8 +102,21 @@ may be absent.
 
 ## Implemented: `nfs.failover` / `nfs.failback` (§1, §3, §4)
 
-`src/failover.rs` implements the planned NFS switch on one client host; orca
-sequences hosts and guests. The SMB/CIFS half of #33 is a separate slice.
+`src/failover.rs` implements the planned switch on one client host; orca
+sequences hosts and guests. It covers NFS and SMB/CIFS, each failed over in
+place: NFS to the target's NFS export, SMB to the target's share of the same
+name.
+
+SMB specifics:
+
+- Map entries use autofs `://host/share` syntax and mount-table entries
+  `//host/share`; both are matched and relocated, keeping their syntax.
+- Evidence for an SMB share is keyed `smb:<share>`: run
+  `nfs.replica-evidence --server S --path <dir> --share <share>` on the target.
+- A pinned SMB consumer sets `protocol: "cifs"` and `export` to the share
+  name. It is re-mounted with `--cifs-mount-options` (default
+  `vers=3.1.1,soft,credentials=/root/.orca-smb.cred`).
+- `cifs`, `smb3`, and `smbfs` mounts all count as leftovers.
 
 | Tool | Mutates | Purpose |
 |---|---|---|

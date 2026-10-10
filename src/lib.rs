@@ -23,7 +23,7 @@ use plugin_toolkit::storage::{
 /// Network filesystem types this crate reports on. Single source shared by the
 /// live mount-table read ([`read_mounts`]) and the stream parser's fstype gate
 /// ([`is_network_fs`]) so both agree on what counts as a network mount.
-const NETWORK_FSTYPES: &[&str] = &["nfs", "nfs4", "cifs", "smbfs"];
+const NETWORK_FSTYPES: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs"];
 const FSTAB: &str = "/etc/fstab";
 /// Static NFS server export table, read as the fallback when `exportfs -v`
 /// (the running server's live view) is unavailable.
