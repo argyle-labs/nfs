@@ -200,6 +200,63 @@ pub struct RecoverResult {
     /// machinery is the shared [`mount_recover`] module, not duplicated here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumers: Option<mount_recover::ConsumerRecoverResult>,
+    /// Re-attached mountpoints that are not in a shared peer group. Container
+    /// and LXC binds of them (even `rslave`) never see this or any later
+    /// remount; the parent mount needs `mount --make-rshared` and the
+    /// consumers a restart. Common on non-systemd hosts, where `/` is private.
+    #[serde(default)]
+    pub not_shared: Vec<String>,
+}
+
+const MOUNTINFO: &str = "/proc/self/mountinfo";
+
+/// Mountpoints that are in a shared peer group, from a `/proc/*/mountinfo`
+/// stream. Only the topmost mount of a stacked mountpoint counts.
+pub fn parse_shared<R: Read>(r: R) -> std::collections::HashMap<String, bool> {
+    let mut out = std::collections::HashMap::new();
+    for line in BufReader::new(r).lines().map_while(std::result::Result::ok) {
+        let Some((head, _)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fields: Vec<&str> = head.split_whitespace().collect();
+        let Some(mp) = fields.get(4) else {
+            continue;
+        };
+        let shared = fields[6..].iter().any(|f| f.starts_with("shared:"));
+        out.insert(unescape_mountinfo(mp), shared);
+    }
+    out
+}
+
+/// mountinfo octal-escapes space, tab, newline and backslash.
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 4 <= b.len() && b[i + 1] <= b'3' && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Of `mountpoints`, those mounted but not shared. Unreadable mountinfo or an
+/// absent mountpoint reports nothing.
+fn not_shared(mountpoints: &[String]) -> Vec<String> {
+    let Ok(f) = std::fs::File::open(MOUNTINFO) else {
+        return Vec::new();
+    };
+    let shared = parse_shared(f);
+    mountpoints
+        .iter()
+        .filter(|mp| shared.get(*mp) == Some(&false))
+        .cloned()
+        .collect()
 }
 
 /// Is `fstype` one of the network filesystems this crate reports on?
@@ -751,6 +808,7 @@ pub async fn recover_stale(
         result.no_stale_found = result.remounted.is_empty()
             && result.still_missing.is_empty()
             && result.unmanaged.is_empty();
+        result.not_shared = not_shared(&result.remounted);
         return Ok(result);
     }
 
@@ -783,6 +841,13 @@ pub async fn recover_stale(
             result.still_stale.push(m.mountpoint.clone());
         }
     }
+    let reattached: Vec<String> = result
+        .remounted
+        .iter()
+        .chain(&result.recovered)
+        .cloned()
+        .collect();
+    result.not_shared = not_shared(&reattached);
 
     Ok(result)
 }
@@ -1443,6 +1508,24 @@ proc /proc proc defaults 0 0
     }
 
     #[test]
+    fn mountinfo_marks_shared_peer_groups_topmost_wins() {
+        let info = "\
+22 1 0:21 / / rw,relatime - ext4 /dev/sda1 rw
+40 22 0:40 / /mnt/data rw,relatime shared:12 - nfs 10.0.0.10:/mnt/user/data rw
+41 22 0:41 / /mnt/backups rw,relatime master:3 - cifs //10.0.0.10/backups rw
+42 22 0:42 / /mnt/my\\040share rw shared:5 master:1 - nfs 10.0.0.10:/s rw
+43 40 0:43 / /mnt/data rw,relatime - nfs 10.0.0.11:/mnt/user/data rw
+garbage line
+";
+        let m = parse_shared(info.as_bytes());
+        assert_eq!(m["/"], false);
+        assert_eq!(m["/mnt/backups"], false);
+        assert_eq!(m["/mnt/my share"], true);
+        assert_eq!(m["/mnt/data"], false);
+        assert_eq!(m.len(), 4);
+    }
+
+    #[test]
     fn filter_watch_restricts_to_listed_paths() {
         let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
         let watch = vec!["/mnt/data".to_string()];
@@ -1794,6 +1877,7 @@ new:/export /mnt/x nfs4 rw 0 0
             still_missing: vec!["/mnt/e".into()],
             unmanaged: vec![],
             consumers: None,
+            not_shared: vec!["/mnt/d".into()],
         };
         let s = serde_json::to_string(&r).unwrap();
         // `consumers: None` must be omitted from output.
