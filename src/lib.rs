@@ -12,7 +12,7 @@ use plugin_toolkit::orca_async;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::process::{Command, ToolError};
 use plugin_toolkit::storage::{
-    apply_option_floor, mount_table_of, parse_option_string, probe_health_rw, Capability,
+    apply_option_floor, mount_table_of, parse_option_string, MountEntry, probe_health_rw, Capability,
     ExportEntry, Health, MountOutcome, MountSpec, MountStyle, NormalizedSpec, OptionBuilder,
     OptionSet, RecoverOutcome, RecoveryAction, Share, StorageBackend, StorageError, StorageKind,
 };
@@ -208,15 +208,16 @@ fn is_network_fs(fstype: &str) -> bool {
 }
 
 /// Read the live kernel mount table into a typed list, filtered to network
-/// mounts. Sourced from the storage domain's generic `mount_table_of` so the
-/// plugin and core share ONE definition of the mount table (and its per-OS
-/// parsing) rather than reimplementing `/proc/mounts` parsing here — see
-/// nfs#16. The cross-platform stream parser [`parse_mounts`] is retained for the
-/// unit tests that exercise the parse grammar directly.
+/// mounts, via the storage domain's generic `mount_table_of`.
 pub fn read_mounts() -> Result<Vec<Mount>, NfsError> {
     let table = mount_table_of(NETWORK_FSTYPES).map_err(NfsError::Read)?;
-    Ok(table
+    Ok(network_mounts(table))
+}
+
+fn network_mounts(table: Vec<MountEntry>) -> Vec<Mount> {
+    table
         .into_iter()
+        .filter(|e| is_network_fs(&e.fstype))
         .map(|e| Mount {
             device: e.source,
             mountpoint: e.mountpoint,
@@ -224,32 +225,7 @@ pub fn read_mounts() -> Result<Vec<Mount>, NfsError> {
             health: None,
             layers: 1,
         })
-        .collect())
-}
-
-/// Parse a /proc/mounts-formatted stream. Pulled out for cross-platform tests.
-pub fn parse_mounts<R: Read>(r: R) -> Result<Vec<Mount>, NfsError> {
-    let mut out = Vec::new();
-    for line in BufReader::new(r).lines() {
-        let line = line?;
-        let mut fields = line.split_whitespace();
-        let (Some(device), Some(mountpoint), Some(fstype)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if !is_network_fs(fstype) {
-            continue;
-        }
-        out.push(Mount {
-            device: device.to_string(),
-            mountpoint: mountpoint.to_string(),
-            fstype: fstype.to_string(),
-            health: None,
-            layers: 1,
-        });
-    }
-    Ok(out)
+        .collect()
 }
 
 /// A network-filesystem entry declared in `/etc/fstab`. Captures whether the
@@ -1346,6 +1322,10 @@ mod tests {
     use super::*;
     use plugin_toolkit::serde_json;
 
+    fn parse_proc(raw: &str) -> Vec<Mount> {
+        network_mounts(plugin_toolkit::storage::mount_table::parse_linux_proc_mounts(raw))
+    }
+
     const SAMPLE: &str = "\
 proc /proc proc rw,nosuid,nodev,noexec 0 0
 <ip>:/data /mnt/data nfs4 rw 0 0
@@ -1357,7 +1337,7 @@ nasbox:/legacy /mnt/legacy smbfs ro 0 0
 
     #[test]
     fn parse_filters_to_network_mounts() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         assert_eq!(mounts.len(), 3);
         assert_eq!(mounts[0].fstype, "nfs4");
         assert_eq!(mounts[1].mountpoint, "/mnt/host-e");
@@ -1444,7 +1424,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn filter_watch_restricts_to_listed_paths() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         let watch = vec!["/mnt/data".to_string()];
         let filtered = filter_watch(mounts, &watch);
         assert_eq!(filtered.len(), 1);
@@ -1453,7 +1433,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn filter_watch_matches_subpaths() {
-        let mut mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mut mounts = parse_proc(SAMPLE);
         mounts.push(Mount {
             device: "x".into(),
             mountpoint: "/mnt/data/sub".into(),
@@ -1468,13 +1448,13 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn filter_watch_empty_passes_through() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         assert_eq!(filter_watch(mounts.clone(), &[]).len(), mounts.len());
     }
 
     #[test]
     fn filter_by_fstype_exact_match() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         let cifs_only = filter_by_fstype(mounts, "cifs");
         assert_eq!(cifs_only.len(), 1);
         assert_eq!(cifs_only[0].fstype, "cifs");
@@ -1492,7 +1472,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn filter_by_fstype_empty_passes_through() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         let n = mounts.len();
         assert_eq!(filter_by_fstype(mounts, "").len(), n);
     }
@@ -1646,7 +1626,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn collapse_layers_counts_stacked_mounts() {
-        let collapsed = collapse_layers(parse_mounts(STACKED.as_bytes()).unwrap());
+        let collapsed = collapse_layers(parse_proc(STACKED));
         assert_eq!(collapsed.len(), 2, "one entry per mountpoint");
         let data = collapsed
             .iter()
@@ -1662,7 +1642,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn collapse_layers_preserves_first_seen_order() {
-        let collapsed = collapse_layers(parse_mounts(STACKED.as_bytes()).unwrap());
+        let collapsed = collapse_layers(parse_proc(STACKED));
         assert_eq!(collapsed[0].mountpoint, "/mnt/data");
         assert_eq!(collapsed[1].mountpoint, "/mnt/backups");
     }
@@ -1675,7 +1655,7 @@ proc /proc proc defaults 0 0
 old:/export /mnt/x nfs4 rw 0 0
 new:/export /mnt/x nfs4 rw 0 0
 ";
-        let collapsed = collapse_layers(parse_mounts(raw.as_bytes()).unwrap());
+        let collapsed = collapse_layers(parse_proc(raw));
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].device, "new:/export");
         assert_eq!(collapsed[0].layers, 2);
@@ -1683,7 +1663,7 @@ new:/export /mnt/x nfs4 rw 0 0
 
     #[test]
     fn collapse_layers_is_identity_for_unstacked() {
-        let mounts = parse_mounts(SAMPLE.as_bytes()).unwrap();
+        let mounts = parse_proc(SAMPLE);
         let n = mounts.len();
         let collapsed = collapse_layers(mounts);
         assert_eq!(collapsed.len(), n);
