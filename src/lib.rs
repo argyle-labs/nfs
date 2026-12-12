@@ -91,16 +91,9 @@ pub struct Mount {
     pub fstype: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
-    /// How many mounts are stacked on this mountpoint. `1` is the normal case.
-    ///
-    /// Linux lets a mount be layered over an already-occupied mountpoint; only
-    /// the topmost is reachable by path. A single `umount` pops one layer and
-    /// *reveals the one beneath*, so a mountpoint can probe healthy right after
-    /// a repair and go stale again once that top layer is released — the
-    /// "I fixed it and it broke again on its own" symptom.
-    ///
-    /// Anything `> 1` means a previous release/remount cycle stacked instead of
-    /// replacing, and the mountpoint needs draining ([`release`] loops).
+    #[orca(
+        description = "How many mounts are stacked on this mountpoint. `1` is the normal case. Linux lets a mount be layered over an already-occupied mountpoint; only the topmost is reachable by path. A single `umount` pops one layer and *reveals the one beneath*, so a mountpoint can probe healthy right after a repair and go stale again once that top layer is released — the \"I fixed it and it broke again on its own\" symptom. Anything `> 1` means a previous release/remount cycle stacked instead of replacing, and the mountpoint needs draining ([`release`] loops)."
+    )]
     #[serde(default = "one_layer")]
     pub layers: u32,
 }
@@ -140,9 +133,9 @@ pub struct ReleaseResult {
     pub released: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<ReleaseFailure>,
-    /// Per-mountpoint count of stacked layers actually unmounted. A count `> 1`
-    /// means the mountpoint was stacked and a single `umount` would have left a
-    /// stale layer exposed underneath.
+    #[orca(
+        description = "Per-mountpoint count of stacked layers actually unmounted. A count `> 1` means the mountpoint was stacked and a single `umount` would have left a stale layer exposed underneath."
+    )]
     #[serde(default)]
     pub layers_released: Vec<MountLayers>,
 }
@@ -161,44 +154,40 @@ pub struct ReleaseFailure {
     pub error: String,
 }
 
-/// Outcome of [`recover_stale`]: a stale-mount health-probe → force-release →
-/// `mount -a` → re-probe cycle. `recovered` are mounts that were stale before
-/// and `ok` after; `still_stale` are mounts that did not come back; `errors`
-/// captures any non-fatal step failures (release failures, mount -a failure)
-/// so the caller can log them and continue.
 #[orca_struct]
+#[orca(
+    description = "Outcome of [`recover_stale`]: a stale-mount health-probe → force-release → `mount -a` → re-probe cycle. `recovered` are mounts that were stale before and `ok` after; `still_stale` are mounts that did not come back; `errors` captures any non-fatal step failures (release failures, mount -a failure) so the caller can log them and continue."
+)]
 #[derive(Debug, Clone, Default)]
 pub struct RecoverResult {
-    /// Mountpoints that were stale on the first probe and healthy after recovery.
+    #[orca(
+        description = "Mountpoints that were stale on the first probe and healthy after recovery."
+    )]
     pub recovered: Vec<String>,
-    /// Mountpoints still unhealthy after the recovery sequence.
+    #[orca(description = "Mountpoints still unhealthy after the recovery sequence.")]
     pub still_stale: Vec<String>,
-    /// Non-fatal errors encountered during recovery (per-mount release
-    /// failures, `mount -a` failure, probe errors).
+    #[orca(
+        description = "Non-fatal errors encountered during recovery (per-mount release failures, `mount -a` failure, probe errors)."
+    )]
     pub errors: Vec<String>,
-    /// `true` when there was nothing stale **and** nothing missing to recover
-    /// (fast path / no-op).
+    #[orca(
+        description = "`true` when there was nothing stale **and** nothing missing to recover (fast path / no-op)."
+    )]
     pub no_stale_found: bool,
-    /// Mountpoints declared in fstab but absent from `/proc/mounts` that were
-    /// successfully remounted (the failed-automount / vanished-mount case the
-    /// stale-handle probe is blind to).
+    #[orca(
+        description = "Mountpoints declared in fstab but absent from `/proc/mounts` that were successfully remounted (the failed-automount / vanished-mount case the stale-handle probe is blind to)."
+    )]
     pub remounted: Vec<String>,
-    /// Declared-but-absent mountpoints that could not be remounted.
+    #[orca(description = "Declared-but-absent mountpoints that could not be remounted.")]
     pub still_missing: Vec<String>,
-    /// Stale mountpoints **left alone** because nothing in `/etc/fstab`
-    /// declares them.
-    ///
-    /// Recovery is force-release then `mount -a`, and `mount -a` only knows
-    /// about fstab. Releasing a mount fstab does not declare converts a
-    /// *degraded* mountpoint into an *absent* one with no way back — strictly
-    /// worse, and not self-healing. Reported so an operator can add an fstab
-    /// entry or remount by hand.
+    #[orca(
+        description = "Stale mountpoints **left alone** because nothing in `/etc/fstab` declares them. Recovery is force-release then `mount -a`, and `mount -a` only knows about fstab. Releasing a mount fstab does not declare converts a *degraded* mountpoint into an *absent* one with no way back — strictly worse, and not self-healing. Reported so an operator can add an fstab entry or remount by hand."
+    )]
     #[serde(default)]
     pub unmanaged: Vec<String>,
-    /// Consumer-aware bind-mount recovery outcome. Populated only when the host
-    /// sweep left the host healthy and a container runtime was supplied; `None`
-    /// when the consumer sweep did not run (host-only recovery). The consumer
-    /// machinery is the shared [`mount_recover`] module, not duplicated here.
+    #[orca(
+        description = "Consumer-aware bind-mount recovery outcome. Populated only when the host sweep left the host healthy and a container runtime was supplied; `None` when the consumer sweep did not run (host-only recovery). The consumer machinery is the shared [`mount_recover`] module, not duplicated here."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumers: Option<mount_recover::ConsumerRecoverResult>,
 }
@@ -229,16 +218,16 @@ fn network_mounts(table: Vec<MountEntry>) -> Vec<Mount> {
         .collect()
 }
 
-/// A network-filesystem entry declared in `/etc/fstab`. Captures whether the
-/// entry is managed by `x-systemd.automount` — those need the failed automount
-/// unit reset before a remount will take, which a bare `mount -a` does not do.
 #[orca_struct]
+#[orca(
+    description = "A network-filesystem entry declared in `/etc/fstab`. Captures whether the entry is managed by `x-systemd.automount` — those need the failed automount unit reset before a remount will take, which a bare `mount -a` does not do."
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FstabEntry {
     pub device: String,
     pub mountpoint: String,
     pub fstype: String,
-    /// `true` when the options list contains `x-systemd.automount`.
+    #[orca(description = "`true` when the options list contains `x-systemd.automount`.")]
     pub automount: bool,
 }
 
