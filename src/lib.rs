@@ -1181,7 +1181,7 @@ impl StorageBackend for NfsBackend {
             },
             credential: spec.credential.clone(),
             secret_file: None,
-            remount_policy: spec.remount_policy.clone(),
+            remount_policy: spec.remount_policy,
             enabled: spec.enabled,
         })
     }
