@@ -1,6 +1,6 @@
 [package]
 name = "nfs"
-version = "0.1.0"
+version = "0.0.0"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 edition = "2021"
 description = "NFS StorageBackend with stale-mount self-heal — backend-only orca plugin"
