@@ -85,7 +85,7 @@ fn tool_error_to_io(e: &ToolError) -> std::io::Error {
 
 #[orca_struct]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
+pub struct NfsMount {
     pub device: String,
     pub mountpoint: String,
     pub fstype: String,
@@ -106,14 +106,14 @@ fn one_layer() -> u32 {
 /// count. Keeps the **topmost** mount's device/fstype, since that is what a
 /// path lookup actually resolves to; the kernel mount table is ordered
 /// oldest-first, so the last entry for a mountpoint is the top of the stack.
-pub fn collapse_layers(mounts: Vec<Mount>) -> Vec<Mount> {
+pub fn collapse_layers(mounts: Vec<NfsMount>) -> Vec<NfsMount> {
     let mut order: Vec<String> = Vec::new();
-    let mut by_mp: std::collections::HashMap<String, Mount> = std::collections::HashMap::new();
+    let mut by_mp: std::collections::HashMap<String, NfsMount> = std::collections::HashMap::new();
     for m in mounts {
         match by_mp.get_mut(&m.mountpoint) {
             Some(existing) => {
                 let layers = existing.layers + 1;
-                *existing = Mount { layers, ..m };
+                *existing = NfsMount { layers, ..m };
             }
             None => {
                 order.push(m.mountpoint.clone());
@@ -199,16 +199,16 @@ fn is_network_fs(fstype: &str) -> bool {
 
 /// Read the live kernel mount table into a typed list, filtered to network
 /// mounts, via the storage domain's generic `mount_table_of`.
-pub fn read_mounts() -> Result<Vec<Mount>, NfsError> {
+pub fn read_mounts() -> Result<Vec<NfsMount>, NfsError> {
     let table = mount_table_of(NETWORK_FSTYPES).map_err(NfsError::Read)?;
     Ok(network_mounts(table))
 }
 
-fn network_mounts(table: Vec<MountEntry>) -> Vec<Mount> {
+fn network_mounts(table: Vec<MountEntry>) -> Vec<NfsMount> {
     table
         .into_iter()
         .filter(|e| is_network_fs(&e.fstype))
-        .map(|e| Mount {
+        .map(|e| NfsMount {
             device: e.source,
             mountpoint: e.mountpoint,
             fstype: e.fstype,
@@ -433,7 +433,7 @@ async fn systemd_escape(mountpoint: &str, suffix: &str) -> Result<String, NfsErr
 
 /// Restrict mounts to a configured watch list. `/foo` matches `/foo` and
 /// any subpath `/foo/...`. Empty watch list = pass through.
-pub fn filter_watch(mounts: Vec<Mount>, watch: &[String]) -> Vec<Mount> {
+pub fn filter_watch(mounts: Vec<NfsMount>, watch: &[String]) -> Vec<NfsMount> {
     if watch.is_empty() {
         return mounts;
     }
@@ -445,7 +445,7 @@ pub fn filter_watch(mounts: Vec<Mount>, watch: &[String]) -> Vec<Mount> {
 }
 
 /// Filter by exact filesystem type. Empty filter = pass through.
-pub fn filter_by_fstype(mounts: Vec<Mount>, fstype: &str) -> Vec<Mount> {
+pub fn filter_by_fstype(mounts: Vec<NfsMount>, fstype: &str) -> Vec<NfsMount> {
     if fstype.is_empty() {
         return mounts;
     }
@@ -467,7 +467,7 @@ pub fn filter_by_fstype(mounts: Vec<Mount>, fstype: &str) -> Vec<Mount> {
 /// The recover-vs-leave-vs-indeterminate DECISION comes from the shared storage
 /// table ([`Health::recovery_action`]), single-sourced with smb and core so the
 /// `"stale"` collapse can't drift from the canonical Recover class. Only the
-/// report *labels* are nfs's own (kept for the `Mount::health` field contract):
+/// report *labels* are nfs's own (kept for the `NfsMount::health` field contract):
 /// Stale/Timeout/Missing collapse to `"stale"` so recovery fires; `write_denied`
 /// does NOT (a remount can't fix a server-side perm drift — the fix is a
 /// server-side chmod/chown).
@@ -495,7 +495,7 @@ pub async fn list(
     watch: &[String],
     fstype_filter: &str,
     health_timeout: Duration,
-) -> Result<Vec<Mount>, NfsError> {
+) -> Result<Vec<NfsMount>, NfsError> {
     let mut mounts = collapse_layers(filter_by_fstype(
         filter_watch(read_mounts()?, watch),
         fstype_filter,
@@ -687,7 +687,7 @@ pub async fn recover_stale(
 
     // 1. Probe health of everything now in the mount table.
     let mounts = list(watch, fstype_filter, health_timeout).await?;
-    let mut stale: Vec<Mount> = mounts
+    let mut stale: Vec<NfsMount> = mounts
         .into_iter()
         .filter(|m| m.health.as_deref() == Some("stale"))
         .collect();
@@ -697,7 +697,7 @@ pub async fn recover_stale(
     //    would detach it permanently. Degraded beats gone. An unreadable fstab
     //    means nothing is treated as declared — the conservative direction.
     let declared = read_fstab().unwrap_or_default();
-    let (managed, unmanaged): (Vec<Mount>, Vec<Mount>) = stale
+    let (managed, unmanaged): (Vec<NfsMount>, Vec<NfsMount>) = stale
         .drain(..)
         .partition(|m| declared.iter().any(|e| e.mountpoint == m.mountpoint));
     for m in &unmanaged {
@@ -806,7 +806,7 @@ const RECOVER_OWNER: &str = "nfs";
 /// and returns whether its last health probe was `ok`. A source no nfs mount
 /// covers is `None`: another backend owns it, and reporting it unhealthy would
 /// make the shared sweep skip consumers that backend is responsible for.
-fn host_source_healthy(source: &str, mounts: &[Mount]) -> Option<bool> {
+fn host_source_healthy(source: &str, mounts: &[NfsMount]) -> Option<bool> {
     mounts
         .iter()
         .filter(|m| path_under_watch(source, std::slice::from_ref(&m.mountpoint)))
@@ -1312,7 +1312,7 @@ mod tests {
     use super::*;
     use plugin_toolkit::serde_json;
 
-    fn parse_proc(raw: &str) -> Vec<Mount> {
+    fn parse_proc(raw: &str) -> Vec<NfsMount> {
         network_mounts(plugin_toolkit::storage::mount_table::parse_linux_proc_mounts(raw))
     }
 
@@ -1424,7 +1424,7 @@ proc /proc proc defaults 0 0
     #[test]
     fn filter_watch_matches_subpaths() {
         let mut mounts = parse_proc(SAMPLE);
-        mounts.push(Mount {
+        mounts.push(NfsMount {
             device: "x".into(),
             mountpoint: "/mnt/data/sub".into(),
             fstype: "nfs".into(),
@@ -1481,7 +1481,7 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn mount_and_release_types_round_trip_through_serde() {
-        let m = Mount {
+        let m = NfsMount {
             device: "srv:/x".into(),
             mountpoint: "/mnt/x".into(),
             fstype: "nfs4".into(),
@@ -1489,11 +1489,11 @@ proc /proc proc defaults 0 0
             layers: 1,
         };
         let s = serde_json::to_string(&m).unwrap();
-        let back: Mount = serde_json::from_str(&s).unwrap();
+        let back: NfsMount = serde_json::from_str(&s).unwrap();
         assert_eq!(back, m);
 
         // health=None must be omitted from output.
-        let m2 = Mount {
+        let m2 = NfsMount {
             health: None,
             ..m.clone()
         };
@@ -1680,7 +1680,7 @@ new:/export /mnt/x nfs4 rw 0 0
     #[test]
     fn mount_layers_defaults_to_one_when_absent_from_json() {
         // Payloads that predate the field must deserialize as unstacked, not 0.
-        let m: Mount =
+        let m: NfsMount =
             serde_json::from_str(r#"{"device":"s:/x","mountpoint":"/mnt/x","fstype":"nfs4"}"#)
                 .unwrap();
         assert_eq!(m.layers, 1);
@@ -1707,14 +1707,14 @@ new:/export /mnt/x nfs4 rw 0 0
         // fstab declares its mountpoint.
         let declared = parse_fstab(SAMPLE_FSTAB.as_bytes()).unwrap();
         let stale = vec![
-            Mount {
+            NfsMount {
                 device: "<ip>:/srv/pool/data".into(),
                 mountpoint: "/mnt/<pool>/data".into(),
                 fstype: "nfs4".into(),
                 health: Some("stale".into()),
                 layers: 1,
             },
-            Mount {
+            NfsMount {
                 device: "<ip>:/export/data".into(),
                 mountpoint: "/mnt/data".into(),
                 fstype: "nfs4".into(),
@@ -1722,7 +1722,7 @@ new:/export /mnt/x nfs4 rw 0 0
                 layers: 1,
             },
         ];
-        let (managed, unmanaged): (Vec<Mount>, Vec<Mount>) = stale
+        let (managed, unmanaged): (Vec<NfsMount>, Vec<NfsMount>) = stale
             .into_iter()
             .partition(|m| declared.iter().any(|e| e.mountpoint == m.mountpoint));
         assert_eq!(managed.len(), 1);
@@ -1739,14 +1739,14 @@ new:/export /mnt/x nfs4 rw 0 0
         // `read_fstab().unwrap_or_default()` yields no declarations, so every
         // stale mount partitions as unmanaged — the conservative direction.
         let declared: Vec<FstabEntry> = Vec::new();
-        let stale = vec![Mount {
+        let stale = vec![NfsMount {
             device: "srv:/x".into(),
             mountpoint: "/mnt/x".into(),
             fstype: "nfs4".into(),
             health: Some("stale".into()),
             layers: 1,
         }];
-        let (managed, unmanaged): (Vec<Mount>, Vec<Mount>) = stale
+        let (managed, unmanaged): (Vec<NfsMount>, Vec<NfsMount>) = stale
             .into_iter()
             .partition(|m| declared.iter().any(|e| e.mountpoint == m.mountpoint));
         assert!(managed.is_empty());
@@ -1817,14 +1817,14 @@ new:/export /mnt/x nfs4 rw 0 0
     #[test]
     fn host_source_healthy_is_tristate_by_ownership() {
         let mounts = vec![
-            Mount {
+            NfsMount {
                 device: "srv:/pool".into(),
                 mountpoint: "/mnt/pool".into(),
                 fstype: "nfs4".into(),
                 health: Some("ok".into()),
                 layers: 1,
             },
-            Mount {
+            NfsMount {
                 device: "srv:/pool/data".into(),
                 mountpoint: "/mnt/pool/data".into(),
                 fstype: "nfs4".into(),
