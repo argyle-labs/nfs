@@ -7,7 +7,6 @@ use plugin_toolkit::plugin::Plugin;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("nfs")
-        .version(env!("CARGO_PKG_VERSION"))
         .storage(nfs::NfsBackend::new("nfs"))
         .serve()
 }
