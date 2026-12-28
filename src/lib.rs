@@ -1585,8 +1585,10 @@ proc /proc proc defaults 0 0
     // `read_mounts` delegates to the storage domain's cross-platform
     // `mount_table_of` (`/proc/mounts` on Linux, `/sbin/mount` on macOS), so the
     // read path succeeds off-Linux and `list`/`release` ride that success.
+    #[cfg(not(target_os = "linux"))]
     struct EmptyMountTable;
 
+    #[cfg(not(target_os = "linux"))]
     impl plugin_toolkit::storage::MountTableProvider for EmptyMountTable {
         fn name(&self) -> &str {
             "empty"
@@ -1597,6 +1599,7 @@ proc /proc proc defaults 0 0
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn no_mounts() {
         plugin_toolkit::storage::register_mount_table_provider(std::sync::Arc::new(
             EmptyMountTable,
