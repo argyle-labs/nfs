@@ -156,7 +156,7 @@ pub struct ReleaseFailure {
 #[orca(
     description = "Outcome of [`recover_stale`]: a stale-mount health-probe → force-release → `mount -a` → re-probe cycle. `recovered` are mounts that were stale before and `ok` after; `still_stale` are mounts that did not come back; `errors` captures any non-fatal step failures (release failures, mount -a failure) so the caller can log them and continue."
 )]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct RecoverResult {
     #[orca(
         description = "Mountpoints that were stale on the first probe and healthy after recovery."
@@ -220,7 +220,7 @@ fn network_mounts(table: Vec<MountEntry>) -> Vec<NfsMount> {
 #[orca(
     description = "A network-filesystem entry declared in `/etc/fstab`. Captures whether the entry is managed by `x-systemd.automount` — those need the failed automount unit reset before a remount will take, which a bare `mount -a` does not do."
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct FstabEntry {
     pub device: String,
     pub mountpoint: String,
