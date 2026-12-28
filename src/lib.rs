@@ -84,7 +84,7 @@ fn tool_error_to_io(e: &ToolError) -> std::io::Error {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct NfsMount {
     pub device: String,
     pub mountpoint: String,
@@ -128,7 +128,6 @@ pub fn collapse_layers(mounts: Vec<NfsMount>) -> Vec<NfsMount> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct ReleaseResult {
     pub released: Vec<String>,
     pub skipped: Vec<String>,
@@ -141,14 +140,13 @@ pub struct ReleaseResult {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct MountLayers {
     pub mountpoint: String,
     pub layers: u32,
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct ReleaseFailure {
     pub mountpoint: String,
     pub error: String,
