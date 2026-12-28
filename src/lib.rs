@@ -14,8 +14,8 @@ use plugin_toolkit::process::{Command, ToolError};
 use plugin_toolkit::storage::{
     apply_option_floor, mount_table_of, parse_option_string, probe_health_rw, Capability,
     ExportEntry, Health, MountEntry, MountOutcome, MountSpec, MountStyle, NormalizedSpec,
-    OptionBuilder, OptionSet, RecoverOutcome, RecoveryAction, Share, StorageBackend, StorageError,
-    StorageKind,
+    OptionBuilder, OptionSet, RecoverOutcome, RecoveryAction, Share, ShareAccess, ShareHealth,
+    ShareKind, StorageBackend, StorageError, StorageKind,
 };
 
 /// Network filesystem types this crate reports on. Single source shared by the
@@ -862,6 +862,12 @@ const MAX_TIMEO_DECISECONDS: u32 = 36_000;
 const MAX_RETRANS: u32 = 100;
 const MAX_ACTIMEO_SECONDS: u32 = 86_400;
 
+fn export_path(source: &str) -> Option<String> {
+    source
+        .split_once(":/")
+        .map(|(_, export)| format!("/{export}"))
+}
+
 /// Normalize an nfs source into canonical `host:/export` form. Accepts the
 /// already-canonical form and trims incidental whitespace; rejects an empty
 /// source or one missing the `:` / export separation.
@@ -1213,10 +1219,15 @@ impl StorageBackend for NfsBackend {
             .into_iter()
             .map(|m| Share {
                 id: m.mountpoint.clone(),
+                path: export_path(&m.device),
                 source: m.device,
                 target: Some(m.mountpoint),
                 fstype: m.fstype,
                 mounted: true,
+                kind: ShareKind::Export,
+                members: Vec::new(),
+                access: ShareAccess::Unknown,
+                health: ShareHealth::Unknown,
             })
             .collect())
     }
@@ -1307,7 +1318,21 @@ mod tests {
     use plugin_toolkit::serde_json;
 
     fn parse_proc(raw: &str) -> Vec<NfsMount> {
-        network_mounts(plugin_toolkit::storage::mount_table::parse_linux_proc_mounts(raw))
+        let mountinfo: String = raw
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let [source, mountpoint, fstype, opts, ..] = f.as_slice() else {
+                    return None;
+                };
+                Some(format!(
+                    "1 0 0:0 / {mountpoint} {opts} - {fstype} {source} {opts}\n"
+                ))
+            })
+            .collect();
+        network_mounts(plugin_toolkit::storage::mount_table::parse_linux_mountinfo(
+            &mountinfo,
+        ))
     }
 
     const SAMPLE: &str = "\
@@ -1560,26 +1585,42 @@ proc /proc proc defaults 0 0
     // `read_mounts` delegates to the storage domain's cross-platform
     // `mount_table_of` (`/proc/mounts` on Linux, `/sbin/mount` on macOS), so the
     // read path succeeds off-Linux and `list`/`release` ride that success.
-    // Exercised on non-Linux so those paths keep coverage in CI runners that
-    // aren't Linux.
+    struct EmptyMountTable;
+
+    impl plugin_toolkit::storage::MountTableProvider for EmptyMountTable {
+        fn name(&self) -> &str {
+            "empty"
+        }
+
+        fn mount_table(&self) -> Result<Vec<MountEntry>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn no_mounts() {
+        plugin_toolkit::storage::register_mount_table_provider(std::sync::Arc::new(
+            EmptyMountTable,
+        ));
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn read_mounts_reads_cross_platform() {
-        // Cross-platform read: Ok on macOS (was Err when it opened /proc/mounts).
+        no_mounts();
         assert!(read_mounts().is_ok());
     }
 
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn list_reads_cross_platform() {
+        no_mounts();
         assert!(list(&[], "", Duration::from_secs(1)).await.is_ok());
     }
 
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn release_reads_cross_platform() {
-        // Both force modes enumerate via the cross-platform read and succeed
-        // (no matching network mounts on a non-Linux test host → no-op Ok).
+        no_mounts();
         assert!(release("", "", false).await.is_ok());
         assert!(release("", "", true).await.is_ok());
     }
@@ -1587,11 +1628,7 @@ proc /proc proc defaults 0 0
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn recover_stale_reads_cross_platform() {
-        // The step-1 host mount read now succeeds cross-platform (was the sole
-        // fatal path when it opened /proc/mounts), and the `/etc/fstab` scan is
-        // best-effort — so the sweep returns `Ok` off-Linux instead of an
-        // enumeration `Err`. (Whether anything was stale depends on the host's
-        // live mount state, so only the non-fatal contract is asserted here.)
+        no_mounts();
         let res = recover_stale(&[], "", Duration::from_secs(1)).await;
         assert!(res.is_ok());
     }
@@ -2009,6 +2046,19 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(normalize_nfs_source("no-colon-path").is_err());
         assert!(normalize_nfs_source("host:relative/export").is_err());
         assert!(normalize_nfs_source(":/export").is_err());
+    }
+
+    #[test]
+    fn export_path_is_the_path_after_the_host() {
+        assert_eq!(
+            export_path("192.0.2.10:/mnt/user/downloads").as_deref(),
+            Some("/mnt/user/downloads")
+        );
+        assert_eq!(
+            export_path("[2001:db8::1]:/export").as_deref(),
+            Some("/export")
+        );
+        assert_eq!(export_path("no-export"), None);
     }
 
     #[tokio::test]
