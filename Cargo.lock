@@ -569,7 +569,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "orca"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -589,7 +589,7 @@ dependencies = [
 [[package]]
 name = "orca-acquisition"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca",
  "orca-contract",
@@ -601,12 +601,12 @@ dependencies = [
 [[package]]
 name = "orca-build-env"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 
 [[package]]
 name = "orca-contract"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -630,7 +630,7 @@ dependencies = [
 [[package]]
 name = "orca-deploy-target"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "async-trait",
  "orca-macros",
@@ -644,7 +644,7 @@ dependencies = [
 [[package]]
 name = "orca-env"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-utils",
 ]
@@ -652,7 +652,7 @@ dependencies = [
 [[package]]
 name = "orca-fleet-config"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros",
  "orca-scrub",
@@ -663,7 +663,7 @@ dependencies = [
 [[package]]
 name = "orca-macros"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros-impl",
  "syn 2.0.119",
@@ -672,7 +672,7 @@ dependencies = [
 [[package]]
 name = "orca-macros-impl"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -683,7 +683,7 @@ dependencies = [
 [[package]]
 name = "orca-media"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "num-traits",
  "orca-macros",
@@ -697,7 +697,7 @@ dependencies = [
 [[package]]
 name = "orca-plugin-abi"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros",
  "schemars",
@@ -707,7 +707,7 @@ dependencies = [
 [[package]]
 name = "orca-plugin-proto"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros",
  "orca-plugin-abi",
@@ -719,7 +719,7 @@ dependencies = [
 [[package]]
 name = "orca-plugin-toolkit"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -755,7 +755,7 @@ dependencies = [
 [[package]]
 name = "orca-scrub"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros",
  "orca-utils",
@@ -769,7 +769,7 @@ dependencies = [
 [[package]]
 name = "orca-service"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca",
  "orca-contract",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "orca-storage"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "orca-macros",
  "orca-utils",
@@ -797,7 +797,7 @@ dependencies = [
 [[package]]
 name = "orca-tool-registry"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -820,7 +820,7 @@ dependencies = [
 [[package]]
 name = "orca-utils"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "base64",
@@ -851,7 +851,7 @@ dependencies = [
 [[package]]
 name = "orca-wire"
 version = "0.0.0"
-source = "git+https://github.com/argyle-labs/orca?branch=feat%2Fcore-complete#c78efd3500b7ba2a761996f22c16cecd6dc99651"
+source = "git+https://github.com/argyle-labs/orca?branch=main#1df1d8c1cf1dea49aa20f0294e7a722d1ab6528b"
 dependencies = [
  "anyhow",
  "orca-macros",
