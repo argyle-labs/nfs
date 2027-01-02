@@ -1,14 +1,8 @@
-//! Network mount monitor (NFS + SMB/CIFS).
-//!
-//! Linux-only at runtime — relies on `/proc/mounts`, `stat`, and `umount`.
-//! The parser is platform-agnostic so tests run on any OS.
-
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
 use plugin_toolkit::mount_recover;
-use plugin_toolkit::orca_async;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::process::{Command, ToolError};
 use plugin_toolkit::storage::{
@@ -18,13 +12,8 @@ use plugin_toolkit::storage::{
     ShareKind, StorageBackend, StorageError, StorageKind,
 };
 
-/// Network filesystem types this crate reports on. Single source shared by the
-/// live mount-table read ([`read_mounts`]) and the stream parser's fstype gate
-/// ([`is_network_fs`]) so both agree on what counts as a network mount.
 const NETWORK_FSTYPES: &[&str] = &["nfs", "nfs4", "cifs", "smbfs"];
 const FSTAB: &str = "/etc/fstab";
-/// Static NFS server export table, read as the fallback when `exportfs -v`
-/// (the running server's live view) is unavailable.
 const EXPORTS: &str = "/etc/exports";
 
 #[derive(Debug)]
@@ -75,36 +64,20 @@ impl From<std::io::Error> for NfsError {
     }
 }
 
-/// Fold a [`ToolError`] from [`Command::run_checked`] into the `std::io::Error`
-/// the failure-carrying [`NfsError`] variants (`MountAll`/`Remount`/`Umount`)
-/// wrap, preserving the exact `exit {code:?}: {stderr}` context those variants
-/// rendered before they were routed through `run_checked`.
 fn tool_error_to_io(e: &ToolError) -> std::io::Error {
     std::io::Error::other(format!("exit {:?}: {}", e.code, e.stderr))
 }
 
-#[orca_struct(eq)]
+#[orca::object(eq)]
 pub struct NfsMount {
     pub device: String,
     pub mountpoint: String,
     pub fstype: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
-    #[orca(
-        description = "How many mounts are stacked on this mountpoint. `1` is the normal case. Linux lets a mount be layered over an already-occupied mountpoint; only the topmost is reachable by path. A single `umount` pops one layer and *reveals the one beneath*, so a mountpoint can probe healthy right after a repair and go stale again once that top layer is released — the \"I fixed it and it broke again on its own\" symptom. Anything `> 1` means a previous release/remount cycle stacked instead of replacing, and the mountpoint needs draining ([`release`] loops)."
-    )]
-    #[serde(default = "one_layer")]
+    #[orca(default = 1)]
     pub layers: u32,
 }
 
-fn one_layer() -> u32 {
-    1
-}
-
-/// Collapse stacked mounts into one entry per mountpoint, carrying the layer
-/// count. Keeps the **topmost** mount's device/fstype, since that is what a
-/// path lookup actually resolves to; the kernel mount table is ordered
-/// oldest-first, so the last entry for a mountpoint is the top of the stack.
 pub fn collapse_layers(mounts: Vec<NfsMount>) -> Vec<NfsMount> {
     let mut order: Vec<String> = Vec::new();
     let mut by_mp: std::collections::HashMap<String, NfsMount> = std::collections::HashMap::new();
@@ -126,74 +99,44 @@ pub fn collapse_layers(mounts: Vec<NfsMount>) -> Vec<NfsMount> {
         .collect()
 }
 
-#[orca_struct]
+#[orca::object]
 pub struct ReleaseResult {
     pub released: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<ReleaseFailure>,
-    #[orca(
-        description = "Per-mountpoint count of stacked layers actually unmounted. A count `> 1` means the mountpoint was stacked and a single `umount` would have left a stale layer exposed underneath."
-    )]
-    #[serde(default)]
+    #[orca(default)]
     pub layers_released: Vec<MountLayers>,
 }
 
-#[orca_struct(eq)]
+#[orca::object(eq)]
 pub struct MountLayers {
     pub mountpoint: String,
     pub layers: u32,
 }
 
-#[orca_struct]
+#[orca::object]
 pub struct ReleaseFailure {
     pub mountpoint: String,
     pub error: String,
 }
 
-#[orca_struct(default)]
-#[orca(
-    description = "Outcome of [`recover_stale`]: a stale-mount health-probe → force-release → `mount -a` → re-probe cycle. `recovered` are mounts that were stale before and `ok` after; `still_stale` are mounts that did not come back; `errors` captures any non-fatal step failures (release failures, mount -a failure) so the caller can log them and continue."
-)]
+#[orca::object(default)]
 pub struct RecoverResult {
-    #[orca(
-        description = "Mountpoints that were stale on the first probe and healthy after recovery."
-    )]
     pub recovered: Vec<String>,
-    #[orca(description = "Mountpoints still unhealthy after the recovery sequence.")]
     pub still_stale: Vec<String>,
-    #[orca(
-        description = "Non-fatal errors encountered during recovery (per-mount release failures, `mount -a` failure, probe errors)."
-    )]
     pub errors: Vec<String>,
-    #[orca(
-        description = "`true` when there was nothing stale **and** nothing missing to recover (fast path / no-op)."
-    )]
     pub no_stale_found: bool,
-    #[orca(
-        description = "Mountpoints declared in fstab but absent from `/proc/mounts` that were successfully remounted (the failed-automount / vanished-mount case the stale-handle probe is blind to)."
-    )]
     pub remounted: Vec<String>,
-    #[orca(description = "Declared-but-absent mountpoints that could not be remounted.")]
     pub still_missing: Vec<String>,
-    #[orca(
-        description = "Stale mountpoints **left alone** because nothing in `/etc/fstab` declares them. Recovery is force-release then `mount -a`, and `mount -a` only knows about fstab. Releasing a mount fstab does not declare converts a *degraded* mountpoint into an *absent* one with no way back — strictly worse, and not self-healing. Reported so an operator can add an fstab entry or remount by hand."
-    )]
-    #[serde(default)]
+    #[orca(default)]
     pub unmanaged: Vec<String>,
-    #[orca(
-        description = "Consumer-aware bind-mount recovery outcome. Populated only when the host sweep left the host healthy and a container runtime was supplied; `None` when the consumer sweep did not run (host-only recovery). The consumer machinery is the shared [`mount_recover`] module, not duplicated here."
-    )]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub consumers: Option<mount_recover::ConsumerRecoverResult>,
 }
 
-/// Is `fstype` one of the network filesystems this crate reports on?
 fn is_network_fs(fstype: &str) -> bool {
     NETWORK_FSTYPES.contains(&fstype)
 }
 
-/// Read the live kernel mount table into a typed list, filtered to network
-/// mounts, via the storage domain's generic `mount_table_of`.
 pub fn read_mounts() -> Result<Vec<NfsMount>, NfsError> {
     let table = mount_table_of(NETWORK_FSTYPES).map_err(NfsError::Read)?;
     Ok(network_mounts(table))
@@ -213,26 +156,19 @@ fn network_mounts(table: Vec<MountEntry>) -> Vec<NfsMount> {
         .collect()
 }
 
-#[orca_struct(eq)]
-#[orca(
-    description = "A network-filesystem entry declared in `/etc/fstab`. Captures whether the entry is managed by `x-systemd.automount` — those need the failed automount unit reset before a remount will take, which a bare `mount -a` does not do."
-)]
+#[orca::object(eq)]
 pub struct FstabEntry {
     pub device: String,
     pub mountpoint: String,
     pub fstype: String,
-    #[orca(description = "`true` when the options list contains `x-systemd.automount`.")]
     pub automount: bool,
 }
 
-/// Read `/etc/fstab` and return only its network-filesystem entries.
 pub fn read_fstab() -> Result<Vec<FstabEntry>, NfsError> {
     let f = std::fs::File::open(FSTAB)?;
     parse_fstab(f)
 }
 
-/// Parse an fstab-formatted stream into network-fs entries. Pulled out so tests
-/// run without touching the host's real `/etc/fstab`.
 pub fn parse_fstab<R: Read>(r: R) -> Result<Vec<FstabEntry>, NfsError> {
     let mut out = Vec::new();
     for line in BufReader::new(r).lines() {
@@ -263,12 +199,6 @@ pub fn parse_fstab<R: Read>(r: R) -> Result<Vec<FstabEntry>, NfsError> {
     Ok(out)
 }
 
-/// Read the NFS server exports this host publishes. Prefers the running
-/// server's authoritative view (`exportfs -v`, which resolves wildcards and
-/// fills `fsid=`); falls back to the static [`EXPORTS`] table when `exportfs`
-/// is absent or fails. A host that serves nothing (no `exportfs`, no
-/// `/etc/exports`) reports an empty list rather than an error — read-only and
-/// bounded so it stays cheap on non-server hosts.
 async fn read_exports() -> Result<Vec<ExportEntry>, StorageError> {
     if let Ok(o) = Command::new("exportfs").arg("-v").output().await {
         if o.status.success {
@@ -282,14 +212,6 @@ async fn read_exports() -> Result<Vec<ExportEntry>, StorageError> {
     }
 }
 
-/// Parse `exportfs -v` (or `/etc/exports`) text into one [`ExportEntry`] per
-/// exported path. Both formats share a grammar: a whitespace-leading export
-/// path followed by zero or more `client(opt,opt,...)` specs. `exportfs -v`
-/// emits one client per line and repeats the path, so grouping by path folds
-/// those back together; `/etc/exports` lists every client on one line. `fsid=`
-/// is lifted into [`ExportEntry::fsid`] (and left in `options` as declared).
-/// Blank and `#`-comment lines are skipped. Pure so it's testable without a
-/// running NFS server.
 fn parse_exports(raw: &str) -> Vec<ExportEntry> {
     let mut order: Vec<String> = Vec::new();
     let mut by_path: std::collections::HashMap<String, ExportEntry> =
@@ -314,8 +236,6 @@ fn parse_exports(raw: &str) -> Vec<ExportEntry> {
         });
         for spec in toks {
             let (client, options) = parse_client_spec(spec);
-            // `exportfs -v` renders the everyone/`*` client as `<world>`;
-            // canonicalize back to `*` so both source formats agree.
             let client = if client == "<world>" {
                 "*".to_string()
             } else {
@@ -342,9 +262,6 @@ fn parse_exports(raw: &str) -> Vec<ExportEntry> {
         .collect()
 }
 
-/// Split one `client(opt,opt,...)` export spec into its client and options. A
-/// bare `client` with no parenthesized options yields an empty option list; a
-/// leading `(opts)` with no client yields an empty client.
 fn parse_client_spec(spec: &str) -> (String, Vec<String>) {
     match spec.split_once('(') {
         Some((client, rest)) => {
@@ -360,34 +277,18 @@ fn parse_client_spec(spec: &str) -> (String, Vec<String>) {
     }
 }
 
-/// Expected network mounts (from fstab) that are **absent** from `/proc/mounts`.
-///
-/// This is the failure the stale-handle probe is blind to: when an
-/// `x-systemd.automount` unit lands in `failed` state the mountpoint falls
-/// through to its empty local placeholder directory, which `stat` reports as
-/// perfectly healthy. The only reliable signal is "declared in fstab but not in
-/// the kernel mount table". Honors the same `watch` prefix filter as [`list`].
 pub fn missing_mounts(watch: &[String]) -> Result<Vec<FstabEntry>, NfsError> {
     let live = read_mounts()?;
     let mut expected = read_fstab()?;
     if !watch.is_empty() {
-        // TODO(routes): converges to the shared routes array (WS2) — do not abstract to core yet
         expected.retain(|e| path_under_watch(&e.mountpoint, watch));
     }
     expected.retain(|e| !live.iter().any(|m| m.mountpoint == e.mountpoint));
     Ok(expected)
 }
 
-/// Bring one declared-but-absent mount back. For `x-systemd.automount` entries
-/// the failed automount unit is reset first (`systemctl reset-failed`) — without
-/// that the unit stays failed and on-access auto-mounting never recovers — then
-/// the path is mounted directly (`mount <mountpoint>`), which succeeds whether
-/// or not the host runs systemd. A non-systemd host simply skips the reset.
 pub async fn remount_one(entry: &FstabEntry) -> Result<(), NfsError> {
     if entry.automount {
-        // Best-effort: clear the failed automount + mount units so future
-        // on-access mounting works again. Ignore failures (non-systemd host,
-        // already-clean unit) — the direct mount below is what matters now.
         if let Ok(unit) = systemd_escape(&entry.mountpoint, "automount").await {
             let reset = Command::new("systemctl")
                 .arg("reset-failed")
@@ -409,8 +310,6 @@ pub async fn remount_one(entry: &FstabEntry) -> Result<(), NfsError> {
         })
 }
 
-/// Resolve the systemd unit name for a mountpoint (e.g. `/mnt/<pool>/data` →
-/// `mnt-pool-data.automount`) via `systemd-escape -p --suffix=<suffix>`.
 async fn systemd_escape(mountpoint: &str, suffix: &str) -> Result<String, NfsError> {
     let stdout = Command::new("systemd-escape")
         .arg("-p")
@@ -425,20 +324,16 @@ async fn systemd_escape(mountpoint: &str, suffix: &str) -> Result<String, NfsErr
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
-/// Restrict mounts to a configured watch list. `/foo` matches `/foo` and
-/// any subpath `/foo/...`. Empty watch list = pass through.
 pub fn filter_watch(mounts: Vec<NfsMount>, watch: &[String]) -> Vec<NfsMount> {
     if watch.is_empty() {
         return mounts;
     }
-    // TODO(routes): converges to the shared routes array (WS2) — do not abstract to core yet
     mounts
         .into_iter()
         .filter(|m| path_under_watch(&m.mountpoint, watch))
         .collect()
 }
 
-/// Filter by exact filesystem type. Empty filter = pass through.
 pub fn filter_by_fstype(mounts: Vec<NfsMount>, fstype: &str) -> Vec<NfsMount> {
     if fstype.is_empty() {
         return mounts;
@@ -446,45 +341,17 @@ pub fn filter_by_fstype(mounts: Vec<NfsMount>, fstype: &str) -> Vec<NfsMount> {
     mounts.into_iter().filter(|m| m.fstype == fstype).collect()
 }
 
-/// Probe a mountpoint's health, returning `"ok"` / `"stale"` / `"write_denied"`
-/// / `"error: …"`.
-///
-/// Delegates to the storage domain's [`probe_health_rw`] so the plugin and core
-/// classify identically (nfs#16). It first `stat`s the path on a worker thread
-/// with the timeout budget (a hang, `ESTALE`, or any I/O error → [`Health::Stale`];
-/// a missing path → [`Health::Missing`]) and, only when the mount is live, runs a
-/// marker-file write probe. That surfaces the permission-drift class: a share
-/// whose mode/owner drifted so the mounting identity lost write access still
-/// reads clean but denies writes ([`Health::WriteDenied`]) — the immich
-/// upload-loop shape.
-///
-/// The recover-vs-leave-vs-indeterminate DECISION comes from the shared storage
-/// table ([`Health::recovery_action`]), single-sourced with smb and core so the
-/// `"stale"` collapse can't drift from the canonical Recover class. Only the
-/// report *labels* are nfs's own (kept for the `NfsMount::health` field contract):
-/// Stale/Timeout/Missing collapse to `"stale"` so recovery fires; `write_denied`
-/// does NOT (a remount can't fix a server-side perm drift — the fix is a
-/// server-side chmod/chown).
-///
-/// Note: an intentionally read-only (`ro`) mount reports `write_denied` —
-/// accurate, if not actionable; recovery ignores it, so it is report-only noise.
 pub async fn check_health(mountpoint: &str, timeout: Duration) -> String {
     let health = probe_health_rw(mountpoint, timeout);
     match health.recovery_action() {
         RecoveryAction::Recover => "stale".to_string(),
-        // Indeterminate is reported verbatim, never treated as `ok` (so the
-        // consumer guard and recovery never act on doubt) nor `stale` (so a probe
-        // glitch does not force-release a healthy mount).
         RecoveryAction::Indeterminate if health == Health::Unknown => "error: unknown".to_string(),
         RecoveryAction::Indeterminate => "error: probe failed".to_string(),
-        // Live and readable but writes denied: reported distinctly.
         RecoveryAction::Leave if health == Health::WriteDenied => "write_denied".to_string(),
         RecoveryAction::Leave => "ok".to_string(),
     }
 }
 
-/// `mounts.list` — read /proc/mounts, apply watch + type filters, probe health.
-/// Health probes run concurrently so N stale mounts cost ~one timeout.
 pub async fn list(
     watch: &[String],
     fstype_filter: &str,
@@ -505,16 +372,6 @@ pub async fn list(
     Ok(mounts)
 }
 
-/// `mounts.release` — lazy-unmount matching mounts. Optional host substring
-/// filter (matches against the device field, e.g. `<server>:/data`).
-///
-/// `force == false` → `umount -l` (lazy detach; the default, unchanged).
-/// `force == true`  → `umount -lf` (lazy **and** force; required to detach a
-/// mount whose server is unreachable — a stale NFS handle won't release with
-/// `-l` alone because the kernel still tries to flush).
-///
-/// Failures are collected per-mount instead of fail-fast so partial success
-/// is reported back; one stuck mount won't block the rest.
 pub async fn release(
     host_filter: &str,
     fstype_filter: &str,
@@ -530,9 +387,6 @@ pub async fn release(
             targets.push(m.mountpoint);
         }
     }
-    // Deduplicate: a stacked mountpoint appears once per layer in the mount
-    // table. One umount task per entry would race several `umount` processes
-    // against the same path concurrently. Drain each mountpoint once instead.
     targets.sort();
     targets.dedup();
 
@@ -566,27 +420,11 @@ pub async fn release(
     })
 }
 
-/// Upper bound on unmount iterations for a single mountpoint. A stack deeper
-/// than this means something is actively re-mounting underneath us; report
-/// rather than spin forever.
 const MAX_UNMOUNT_LAYERS: u32 = 16;
 
-/// Unmount one mountpoint until it no longer appears in the kernel mount table.
-///
-/// A single `umount` pops exactly one layer. When a mountpoint has been stacked
-/// — the usual outcome of a naive "umount then mount" repair, because `umount -l`
-/// returns before the mount is actually detached — popping one layer exposes the
-/// stale layer beneath, and the path reads healthy only until that top layer
-/// goes away. Loop until the mountpoint is genuinely absent.
-///
-/// Returns `(mountpoint, layers_popped, outcome)`; `layers_popped` is reported
-/// even on failure so a partial drain stays visible.
 async fn drain_mountpoint(mp: String, umount_flag: &str) -> (String, u32, Result<(), String>) {
     let mut popped = 0u32;
     loop {
-        // Re-read the mount table each pass. This is the authoritative answer to
-        // "is anything still mounted here", and it terminates the loop without
-        // trusting umount's exit code to mean "nothing left".
         let still_mounted = match read_mounts() {
             Ok(mounts) => mounts.iter().any(|m| m.mountpoint == mp),
             Err(e) => return (mp, popped, Err(format!("re-read mount table: {e}"))),
@@ -617,10 +455,6 @@ async fn drain_mountpoint(mp: String, umount_flag: &str) -> (String, u32, Result
     }
 }
 
-/// `mount -a` — (re)mount everything declared in fstab that isn't already
-/// mounted. Used after a force-release to bring detached network mounts back.
-/// A non-zero exit is surfaced as [`NfsError::MountAll`] carrying stderr so the
-/// caller can decide whether to log-and-continue or fail.
 pub async fn mount_all() -> Result<(), NfsError> {
     Command::new("mount")
         .arg("-a")
@@ -632,30 +466,6 @@ pub async fn mount_all() -> Result<(), NfsError> {
         })
 }
 
-/// Orchestrated recovery for one host's network mounts. Handles **two** distinct
-/// failure modes:
-///   * **missing** — declared in fstab but absent from `/proc/mounts` (e.g. a
-///     failed `x-systemd.automount` unit; the mountpoint falls through to its
-///     empty local placeholder dir and `stat` reports it healthy). Invisible to
-///     the stale-handle probe.
-///   * **stale** — present in `/proc/mounts` but I/O hangs (server unreachable).
-///
-/// Sequence (per [[feedback-self-healing-is-mandatory]]: probes do real I/O):
-/// 0. Remount any declared-but-absent mounts (reset failed automount unit +
-///    `mount <mountpoint>`), recording them in `remounted` / `still_missing`.
-/// 1. Probe health of every matching network mount (`stat` with a timeout).
-/// 2. If none are stale, return early; `no_stale_found` is `true` only when
-///    nothing was missing either.
-/// 3. Force-release (`umount -lf`) the stale ones.
-/// 4. `mount -a` to re-attach them from fstab.
-/// 5. Re-probe and classify each previously-stale mount as recovered or
-///    still-stale.
-///
-/// Non-fatal step failures (a release failure, a `mount -a` non-zero exit) are
-/// collected into `errors` rather than aborting — the caller logs and continues
-/// its own recovery (e.g. proxmox lifecycle restart). Only a failure of the
-/// initial host mount-table read (step 1, via the storage domain's
-/// cross-platform `mount_table`) is fatal and returned as `Err`.
 pub async fn recover_stale(
     watch: &[String],
     fstype_filter: &str,
@@ -663,10 +473,6 @@ pub async fn recover_stale(
 ) -> Result<RecoverResult, NfsError> {
     let mut result = RecoverResult::default();
 
-    // 0. Recover declared-but-absent mounts (failed automount / vanished mount).
-    //    This is orthogonal to staleness: a missing mount is NOT in /proc/mounts
-    //    so it never shows up as `stale` below. `missing_mounts` is best-effort —
-    //    a host with no readable /etc/fstab simply contributes nothing here.
     if let Ok(missing) = missing_mounts(watch) {
         for entry in &missing {
             match remount_one(entry).await {
@@ -679,17 +485,12 @@ pub async fn recover_stale(
         }
     }
 
-    // 1. Probe health of everything now in the mount table.
     let mounts = list(watch, fstype_filter, health_timeout).await?;
     let mut stale: Vec<NfsMount> = mounts
         .into_iter()
         .filter(|m| m.health.as_deref() == Some("stale"))
         .collect();
 
-    // 2. Withhold stale mounts fstab does not declare. Step 4 restores via
-    //    `mount -a`, which only knows fstab, so releasing an undeclared mount
-    //    would detach it permanently. Degraded beats gone. An unreadable fstab
-    //    means nothing is treated as declared — the conservative direction.
     let declared = read_fstab().unwrap_or_default();
     let (managed, unmanaged): (Vec<NfsMount>, Vec<NfsMount>) = stale
         .drain(..)
@@ -705,17 +506,12 @@ pub async fn recover_stale(
     let stale = managed;
 
     if stale.is_empty() {
-        // No-op only if there was nothing missing to remount and nothing
-        // withheld as unmanaged — a withheld stale mount is a real finding,
-        // not a clean bill of health.
         result.no_stale_found = result.remounted.is_empty()
             && result.still_missing.is_empty()
             && result.unmanaged.is_empty();
         return Ok(result);
     }
 
-    // 3. Force-release each stale mount. Filter by exact device so we only
-    //    detach the wedged ones, not every network mount on the host.
     for m in &stale {
         match release(&m.device, fstype_filter, true).await {
             Ok(r) => {
@@ -729,12 +525,10 @@ pub async fn recover_stale(
         }
     }
 
-    // 4. Re-attach from fstab.
     if let Err(e) = mount_all().await {
         result.errors.push(e.to_string());
     }
 
-    // 5. Re-probe the previously-stale set.
     for m in &stale {
         let health = check_health(&m.mountpoint, health_timeout).await;
         if health == "ok" {
@@ -747,26 +541,6 @@ pub async fn recover_stale(
     Ok(result)
 }
 
-/// Full self-heal across MANY container runtimes: the host sweep
-/// ([`recover_stale`]) runs ONCE, then the shared consumer-aware sweep restarts
-/// containers whose bind ROOT is stale **while the covering host mount is
-/// healthy** (host self-healed, container still pinning the old superblock) and
-/// starts stopped guests whose managed bind is now live. This is the entry point
-/// the storage `recover` verb drives so a host running both Docker and Proxmox
-/// heals guests under either — see nfs#16.
-///
-/// The consumer machinery is the fstype-agnostic [`mount_recover`] module, shared
-/// with the `smb` backend rather than duplicated here. nfs supplies only the
-/// `host_healthy` closure, derived from its *post-recovery* mount table (a source
-/// is healthy when its longest covering network mount probes `ok`), so the shared
-/// guard never triggers a restart storm during a host-wide outage: a stale source
-/// yields `Some(false)` and those consumers are recorded `skipped_host_stale`;
-/// a source no nfs mount covers yields `None` ("not this backend's"), which the
-/// shared sweep leaves untouched. Bind sources match mountpoints as raw paths, so
-/// a container must bind the real mount path; a symlinked source is not seen as nfs's.
-///
-/// A failure to read `/proc/mounts` during the host sweep is fatal (`Err`), same
-/// as [`recover_stale`]. The consumer sweep itself is best-effort.
 pub async fn recover_stale_multi(
     runtimes: &[Box<dyn mount_recover::ContainerRuntime>],
     watch: &[String],
@@ -775,8 +549,6 @@ pub async fn recover_stale_multi(
 ) -> Result<RecoverResult, NfsError> {
     let mut result = recover_stale(watch, fstype_filter, health_timeout).await?;
 
-    // One post-recovery snapshot shared by every runtime's guard, so N runtimes
-    // do not re-probe the host N times.
     let mounts = list(watch, fstype_filter, health_timeout).await?;
     let host_healthy = |source: &str| host_source_healthy(source, &mounts);
 
@@ -792,14 +564,8 @@ pub async fn recover_stale_multi(
     Ok(result)
 }
 
-/// Owner tag the shared consumer sweep records for consumers nfs heals.
 const RECOVER_OWNER: &str = "nfs";
 
-/// Is the host mount covering `source` healthy? Finds the longest mountpoint
-/// that is a prefix of `source` (the mount the bind actually resolves through)
-/// and returns whether its last health probe was `ok`. A source no nfs mount
-/// covers is `None`: another backend owns it, and reporting it unhealthy would
-/// make the shared sweep skip consumers that backend is responsible for.
 fn host_source_healthy(source: &str, mounts: &[NfsMount]) -> Option<bool> {
     mounts
         .iter()
@@ -808,15 +574,11 @@ fn host_source_healthy(source: &str, mounts: &[NfsMount]) -> Option<bool> {
         .map(|m| m.health.as_deref() == Some("ok"))
 }
 
-/// Does a host path fall under one of the watched prefixes? Shares prefix
-/// semantics with the mount-table [`filter_watch`] so consumer binds and host
-/// mounts match identically.
 fn path_under_watch(path: &str, watch: &[String]) -> bool {
     if watch.is_empty() {
         return true;
     }
     watch.iter().any(|w| {
-        // "/" trims to "" and covers everything; "/mnt/x/" must match like "/mnt/x".
         let w = w.trim_end_matches('/');
         w.is_empty() || matches_prefix(path, w)
     })
@@ -830,35 +592,13 @@ fn matches_prefix(path: &str, w: &str) -> bool {
     }
 }
 
-// ── nfs option grammar ──────────────────────────────────────────────────────
-//
-// The nfs backend owns the grammar of its own mount options end to end — core is
-// fstype-agnostic and neither parses nor renders them. `parse_nfs_options` turns
-// the raw comma string a `MountSpec` carries into a local typed [`NfsOptions`],
-// rejecting anything malformed or self-contradictory at declare time rather than
-// at mount time. `render_nfs_options` is the inverse — it renders the canonical
-// comma string (including the resilient-default safety floor) that core stamps
-// verbatim into `OptionSet::Raw`. `normalize_nfs_source` canonicalizes the
-// `host:/export` form.
-
-/// NFS protocol versions this backend accepts for `vers=`. Anything else is a
-/// hard rejection: a bad version silently falls back in the kernel, so catching
-/// it here keeps a typo from becoming a wrong-protocol mount.
 const VALID_NFS_VERS: &[&str] = &["3", "4", "4.0", "4.1", "4.2"];
 
-/// Sane transfer-size bounds for `rsize`/`wsize` (bytes). The Linux client clamps
-/// to its own limits, but a value outside [4 KiB, 16 MiB] or not a power-of-two
-/// multiple of the page is almost always a mistake; reject the obviously-wrong
-/// ones rather than let the kernel silently renegotiate.
 const MIN_XSIZE: u32 = 4096;
 const MAX_XSIZE: u32 = 16 * 1024 * 1024;
 
-/// `timeo` is in deciseconds; a value of 0 disables the timeout (a footgun on a
-/// network mount) and anything beyond ~1 hour is nonsensical.
 const MAX_TIMEO_DECISECONDS: u32 = 36_000;
 
-/// Upper bound for `retrans` / `actimeo`; large-but-finite guard against typos
-/// (e.g. a stray extra digit) rather than a protocol limit.
 const MAX_RETRANS: u32 = 100;
 const MAX_ACTIMEO_SECONDS: u32 = 86_400;
 
@@ -868,9 +608,6 @@ fn export_path(source: &str) -> Option<String> {
         .map(|(_, export)| format!("/{export}"))
 }
 
-/// Normalize an nfs source into canonical `host:/export` form. Accepts the
-/// already-canonical form and trims incidental whitespace; rejects an empty
-/// source or one missing the `:` / export separation.
 fn normalize_nfs_source(source: &str) -> Result<String, StorageError> {
     let s = source.trim();
     if s.is_empty() {
@@ -894,17 +631,12 @@ fn normalize_nfs_source(source: &str) -> Result<String, StorageError> {
     Ok(format!("{host}:{export}"))
 }
 
-/// Parse a numeric nfs option, tagging the field name in any error.
 fn parse_num(key: &str, value: &str) -> Result<u32, StorageError> {
     value
         .parse::<u32>()
         .map_err(|_| StorageError::Other(format!("nfs option `{key}` is not a number: `{value}`")))
 }
 
-/// The nfs backend's local typed option model. Core never sees this — it holds
-/// only the rendered `OptionSet::Raw` string. This backend owns the full NFS
-/// option grammar: the fields below are the ones it parses, validates, and
-/// renders.
 #[derive(Debug, Clone, PartialEq)]
 struct NfsOptions {
     vers: Option<String>,
@@ -916,20 +648,9 @@ struct NfsOptions {
     rsize: Option<u32>,
     wsize: Option<u32>,
     netdev: bool,
-    /// Any further raw `key` / `key=value` options, order-preserved.
     extra: Vec<String>,
 }
 
-/// Parse a raw comma-separated nfs option string into a typed [`NfsOptions`],
-/// enforcing the backend's grammar:
-///   * `vers` must be one of [`VALID_NFS_VERS`];
-///   * `hard` and `soft` are mutually exclusive (declaring both is rejected);
-///   * `timeo`/`retrans`/`actimeo`/`rsize`/`wsize` must parse and sit in sane
-///     bounds;
-///   * `_netdev` sets the netdev flag;
-///   * every other `key` / `key=value` token is preserved verbatim in `extra`,
-///     so a legal-but-untyped option (`nconnect=4`, `nofail`, `ro`) rides
-///     through without the backend having to enumerate the whole kernel grammar.
 fn parse_nfs_options(raw: Option<&str>) -> Result<NfsOptions, StorageError> {
     let mut vers = None;
     let mut hard = None;
@@ -943,7 +664,6 @@ fn parse_nfs_options(raw: Option<&str>) -> Result<NfsOptions, StorageError> {
     let mut extra = Vec::new();
 
     let raw = raw.unwrap_or("");
-    // Generic tokenizer (core mechanics); the NFS grammar below is all ours.
     for opt in parse_option_string(raw) {
         let (key, value) = (opt.key, opt.value);
         match (key, value) {
@@ -987,8 +707,6 @@ fn parse_nfs_options(raw: Option<&str>) -> Result<NfsOptions, StorageError> {
             ("rsize", Some(v)) => rsize = Some(check_xsize("rsize", parse_num("rsize", v)?)?),
             ("wsize", Some(v)) => wsize = Some(check_xsize("wsize", parse_num("wsize", v)?)?),
             ("_netdev", None) => netdev = true,
-            // hard/soft/vers with the wrong arity → clear rejection rather than
-            // silently dropping into `extra`.
             ("hard" | "soft" | "_netdev", Some(_)) => {
                 return Err(StorageError::Other(format!(
                     "nfs option `{key}` takes no value"
@@ -999,7 +717,6 @@ fn parse_nfs_options(raw: Option<&str>) -> Result<NfsOptions, StorageError> {
                     "nfs option `{key}` requires a value"
                 )));
             }
-            // Legal-but-untyped passthrough (nofail, ro, nconnect=4, …).
             _ => extra.push(match value {
                 Some(v) => format!("{key}={v}"),
                 None => key.to_string(),
@@ -1027,19 +744,7 @@ fn parse_nfs_options(raw: Option<&str>) -> Result<NfsOptions, StorageError> {
     })
 }
 
-/// Render a typed [`NfsOptions`] into the canonical comma-joined nfs option
-/// string, applying the resilient-default **safety floor** first. This backend
-/// owns both the grammar and the floor.
-///
-/// Safety floor: an NFS mount that declares neither `soft` nor `hard` inherits the
-/// kernel default of `hard`, which — when the server reboots — puts every process
-/// touching the mount into uninterruptible `D` and can wedge the whole client
-/// host. So for a mount that hasn't opted into `hard`, ensure the resilient set
-/// `soft`, `softreval`, and a fast-fail `timeo=50`/`retrans=2`. An explicit `hard`
-/// is respected and left untouched. Idempotent — never duplicates a declared one.
 fn render_nfs_options(o: &NfsOptions) -> String {
-    // Build the base token list with the generic builder; every key/flag below
-    // is NFS grammar the plugin owns.
     let mut b = OptionBuilder::new();
     if let Some(v) = &o.vers {
         b.opt("vers", Some(v));
@@ -1062,9 +767,6 @@ fn render_nfs_options(o: &NfsOptions) -> String {
         b.opt("wsize", Some(&v.to_string()));
     }
     b.flag("_netdev", o.netdev).extra(o.extra.clone());
-    // Split back into tokens so the safety floor (which reasons about presence of
-    // individual keys) can be applied before the final join. Tokens never contain
-    // a comma, so this round-trips the builder's output exactly.
     let base = b.finish();
     let mut parts: Vec<String> = if base.is_empty() {
         Vec::new()
@@ -1075,12 +777,6 @@ fn render_nfs_options(o: &NfsOptions) -> String {
     parts.join(",")
 }
 
-/// Apply the NFS safety floor to an already-rendered option token list, in place.
-/// The floor *values* are NFS grammar owned here; the *mechanism* (skip when an
-/// explicit `hard` opt-out is present, else add each absent default) is core's
-/// generic [`apply_option_floor`]. An explicit `hard` is respected (operator
-/// override) and left untouched; otherwise `soft`/`softreval`/`timeo=50`/
-/// `retrans=2` are added when absent.
 fn enforce_nfs_safe_options(parts: &mut Vec<String>) {
     apply_option_floor(
         parts,
@@ -1094,7 +790,6 @@ fn enforce_nfs_safe_options(parts: &mut Vec<String>) {
     );
 }
 
-/// Bounds-check a transfer size (`rsize`/`wsize`).
 fn check_xsize(key: &str, n: u32) -> Result<u32, StorageError> {
     if !(MIN_XSIZE..=MAX_XSIZE).contains(&n) {
         return Err(StorageError::Other(format!(
@@ -1104,12 +799,6 @@ fn check_xsize(key: &str, n: u32) -> Result<u32, StorageError> {
     Ok(n)
 }
 
-// ── storage domain backend ──────────────────────────────────────────────────
-
-/// NFS/SMB network-share backend for the `storage` domain. Contributes the
-/// host's live network mounts as shares and exposes lazy/forced unmount. Mount
-/// and usage stay [`StorageError::Unsupported`] — this adapter reads the
-/// kernel's mount table rather than driving fstab/automount itself.
 pub struct NfsBackend {
     name: String,
 }
@@ -1126,7 +815,7 @@ impl Default for NfsBackend {
     }
 }
 
-#[orca_async]
+#[orca::seam]
 impl StorageBackend for NfsBackend {
     fn name(&self) -> &str {
         &self.name
@@ -1149,19 +838,11 @@ impl StorageBackend for NfsBackend {
         "nfs://local".to_string()
     }
 
-    /// nfs mounts are kernel mounts realized through autofs — the default.
     fn mount_style(&self) -> MountStyle {
         MountStyle::KernelMount
     }
 
-    /// Parse + validate an nfs mount spec into a local typed [`NfsOptions`],
-    /// rejecting malformed or conflicting options (bad `vers`, `hard`+`soft`,
-    /// out-of-range numerics) at declare time. The source (and any failover
-    /// sources) are normalized to canonical `host:/export` form.
     async fn validate_spec(&self, spec: &MountSpec) -> Result<NormalizedSpec, StorageError> {
-        // Parse + validate locally, then render (with the safety floor) into the
-        // opaque `OptionSet::Raw` string core carries. Core neither parses nor
-        // renders nfs grammar — the plugin owns it end to end.
         let parsed = parse_nfs_options(spec.options.as_deref())?;
         let rendered = render_nfs_options(&parsed);
         let source = normalize_nfs_source(&spec.source)?;
@@ -1186,19 +867,10 @@ impl StorageBackend for NfsBackend {
         })
     }
 
-    /// Emit the canonical comma-separated nfs option string autofs's `-fstype`
-    /// line / `mount -o` consumes — including the NFS safety floor. Core is
-    /// fstype-agnostic: it hands this method an `OptionSet::Raw` holding either the
-    /// declared option string (the autofs map path renders straight from the raw
-    /// store) or the already-rendered string from `validate_spec`. Either way the
-    /// plugin re-parses and renders, so the floor is always applied and the output
-    /// is idempotent under a second render.
     fn render_options(&self, spec: &NormalizedSpec) -> String {
         let OptionSet::Raw { options } = &spec.options;
         match parse_nfs_options(options.as_deref()) {
             Ok(parsed) => render_nfs_options(&parsed),
-            // A string that no longer parses (unexpected) falls back to verbatim so
-            // rendering never panics; validate_spec already rejected bad options.
             Err(_) => options.clone().unwrap_or_default(),
         }
     }
@@ -1207,8 +879,6 @@ impl StorageBackend for NfsBackend {
         vec!["nfs4".to_string(), "nfs".to_string()]
     }
 
-    /// The NFS transport port core probes for source liveness. Core holds no
-    /// port literal — it asks the fstype's owning backend, which is nfs here.
     fn default_source_port(&self) -> Option<u16> {
         Some(2049)
     }
@@ -1232,9 +902,6 @@ impl StorageBackend for NfsBackend {
             .collect())
     }
 
-    /// Enumerate the NFS exports this host serves (`storage.exports`). Reads the
-    /// running server's live view via `exportfs -v`, falling back to the static
-    /// `/etc/exports` table, and lifts `fsid=` per export. Read-only.
     async fn list_exports(&self) -> Result<Vec<ExportEntry>, StorageError> {
         read_exports().await
     }
@@ -1268,13 +935,6 @@ impl StorageBackend for NfsBackend {
         watch: &[String],
         health_timeout: Duration,
     ) -> Result<RecoverOutcome, StorageError> {
-        // The storage `recover` verb drives the FULL self-heal: host sweep then
-        // the consumer-aware bind-mount sweep (guarded on host-health) across
-        // EVERY container runtime present on the host — Docker and/or Proxmox
-        // (`pct`). `RecoverOutcome` is a closed toolkit type with no consumer
-        // fields, so consumer results are folded into its existing vecs with a
-        // `consumer:` tag (and `started:` for stopped guests brought up) so a
-        // caller can still see them.
         let runtimes = mount_recover::detect_runtimes().await;
         let mut r = recover_stale_multi(&runtimes, watch, "", health_timeout)
             .await
@@ -1298,16 +958,11 @@ impl StorageBackend for NfsBackend {
             remounted: r.remounted,
             still_missing: r.still_missing,
             errors,
-            // `no_stale_found` still reflects the HOST sweep only — a clean host
-            // with a stale consumer is not a no-op, but the consumer detail rides
-            // in the vecs above.
             no_stale_found: r.no_stale_found,
         })
     }
 }
 
-/// Register the nfs storage backend with the process-global `storage` registry.
-/// Called once at daemon startup. Idempotent — re-registering replaces by name.
 pub fn bootstrap() {
     plugin_toolkit::storage::register_backend(Arc::new(NfsBackend::default()));
 }
@@ -1353,14 +1008,12 @@ nasbox:/legacy /mnt/legacy smbfs ro 0 0
         assert_eq!(mounts[2].fstype, "smbfs");
     }
 
-    // `exportfs -v` view: one client per line, path repeated, `<world>` for `*`.
     const SAMPLE_EXPORTFS: &str = "\
 /srv/nfs/data \t10.0.0.0/24(sync,wdelay,hide,no_subtree_check,fsid=1,sec=sys,rw,secure,root_squash)
 /srv/nfs/data \t192.168.1.0/24(sync,wdelay,hide,no_subtree_check,fsid=1,sec=sys,ro,secure,root_squash)
 /srv/nfs/media \t<world>(sync,wdelay,hide,no_subtree_check,sec=sys,ro,secure,root_squash)
 ";
 
-    // `/etc/exports` view: all clients on one line, comments and blanks skipped.
     const SAMPLE_ETC_EXPORTS: &str = "\
 # NFS exports
 /srv/nfs/data 10.0.0.0/24(rw,sync,no_subtree_check,fsid=1) 192.168.1.0/24(ro,sync)
@@ -1378,7 +1031,6 @@ nasbox:/legacy /mnt/legacy smbfs ro 0 0
         assert!(data.options.iter().any(|o| o == "rw"));
         assert!(data.options.iter().any(|o| o == "ro"));
         let media = exports.iter().find(|e| e.path == "/srv/nfs/media").unwrap();
-        // `<world>` canonicalizes back to `*`; no fsid declared.
         assert_eq!(media.allowed_clients, ["*"]);
         assert_eq!(media.fsid, None);
     }
@@ -1511,14 +1163,6 @@ proc /proc proc defaults 0 0
         let back: NfsMount = serde_json::from_str(&s).unwrap();
         assert_eq!(back, m);
 
-        // health=None must be omitted from output.
-        let m2 = NfsMount {
-            health: None,
-            ..m.clone()
-        };
-        let s2 = serde_json::to_string(&m2).unwrap();
-        assert!(!s2.contains("health"));
-
         let r = ReleaseResult {
             released: vec!["/a".into()],
             skipped: vec!["/b".into()],
@@ -1545,46 +1189,29 @@ proc /proc proc defaults 0 0
     #[cfg(unix)]
     #[tokio::test]
     async fn check_health_returns_write_denied_for_readonly_dir() {
-        // Perm-drift shape: a live, readable dir the process can't write to
-        // (0o555). `probe_health_rw` stats it clean, then the write probe fails
-        // EACCES → "write_denied", NOT "ok" (masks the drift) or "stale" (a
-        // remount can't fix server-side perms). Skipped under root, which
-        // bypasses mode bits.
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         let s = check_health(dir.path().to_str().unwrap(), Duration::from_secs(5)).await;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).ok();
         if s == "ok" {
-            return; // running as root: mode bits bypassed, inconclusive
+            return;
         }
         assert_eq!(s, "write_denied");
     }
 
     #[tokio::test]
     async fn check_health_returns_stale_for_missing_path() {
-        // Health probing delegates to the storage domain's `probe_health`, which
-        // maps a missing path to `Health::Missing`. A failed automount that fell
-        // through to a bare/absent dir must reach the recovery path, so
-        // `check_health` collapses Missing → "stale" so remount fires (regression
-        // guard: a bare `stat` returning "error: …" never triggered remount).
         let s = check_health("/definitely/not/here/orca_nfs_test", Duration::from_secs(5)).await;
         assert_eq!(s, "stale");
     }
 
     #[tokio::test]
     async fn check_health_returns_stale_when_timeout_elapses() {
-        // 1ns budget against the real `stat` process expires before exec
-        // completes → "stale" branch.
         let s = check_health("/", Duration::from_nanos(1)).await;
-        // Allow either stale (timeout) or ok (impossibly fast) — both cover
-        // the matching arm and any flake stays green.
         assert!(s == "stale" || s == "ok");
     }
 
-    // `read_mounts` delegates to the storage domain's cross-platform
-    // `mount_table_of` (`/proc/mounts` on Linux, `/sbin/mount` on macOS), so the
-    // read path succeeds off-Linux and `list`/`release` ride that success.
     #[cfg(not(target_os = "linux"))]
     struct EmptyMountTable;
 
@@ -1636,12 +1263,6 @@ proc /proc proc defaults 0 0
         assert!(res.is_ok());
     }
 
-    // ── regression: stacked mounts ──────────────────────────────────────────
-    // `umount -l` returns before the mount is detached, so a following `mount`
-    // layers on top instead of replacing. Only the topmost layer is reachable
-    // by path, so a repair probes healthy and then "spontaneously" breaks again
-    // once that layer is released and the dead one beneath is revealed.
-
     const STACKED: &str = "\
 <ip>:/export/data /mnt/data nfs4 rw 0 0
 <ip>:/export/data /mnt/data nfs4 rw 0 0
@@ -1673,8 +1294,6 @@ proc /proc proc defaults 0 0
 
     #[test]
     fn collapse_layers_keeps_topmost_device() {
-        // The mount table is oldest-first, so the *last* entry for a mountpoint
-        // is what a path lookup resolves to.
         let raw = "\
 old:/export /mnt/x nfs4 rw 0 0
 new:/export /mnt/x nfs4 rw 0 0
@@ -1713,16 +1332,11 @@ new:/export /mnt/x nfs4 rw 0 0
 
     #[test]
     fn mount_layers_defaults_to_one_when_absent_from_json() {
-        // Payloads that predate the field must deserialize as unstacked, not 0.
         let m: NfsMount =
             serde_json::from_str(r#"{"device":"s:/x","mountpoint":"/mnt/x","fstype":"nfs4"}"#)
                 .unwrap();
         assert_eq!(m.layers, 1);
     }
-
-    // ── regression: unmanaged mounts must not be released ───────────────────
-    // Recovery restores via `mount -a`, which only knows fstab. Releasing a
-    // mount fstab does not declare detaches it permanently.
 
     #[test]
     fn recover_result_tracks_unmanaged_mounts() {
@@ -1737,8 +1351,6 @@ new:/export /mnt/x nfs4 rw 0 0
 
     #[test]
     fn unmanaged_partition_withholds_mounts_absent_from_fstab() {
-        // The guard in recover_stale: a stale mount is releasable only when
-        // fstab declares its mountpoint.
         let declared = parse_fstab(SAMPLE_FSTAB.as_bytes()).unwrap();
         let stale = vec![
             NfsMount {
@@ -1770,8 +1382,6 @@ new:/export /mnt/x nfs4 rw 0 0
 
     #[test]
     fn unreadable_fstab_withholds_everything() {
-        // `read_fstab().unwrap_or_default()` yields no declarations, so every
-        // stale mount partitions as unmanaged — the conservative direction.
         let declared: Vec<FstabEntry> = Vec::new();
         let stale = vec![NfsMount {
             device: "srv:/x".into(),
@@ -1800,8 +1410,6 @@ new:/export /mnt/x nfs4 rw 0 0
             consumers: None,
         };
         let s = serde_json::to_string(&r).unwrap();
-        // `consumers: None` must be omitted from output.
-        assert!(!s.contains("consumers"), "None consumers should be skipped");
         let back: RecoverResult = serde_json::from_str(&s).unwrap();
         assert_eq!(back.recovered, r.recovered);
         assert_eq!(back.still_stale, r.still_stale);
@@ -1824,7 +1432,7 @@ new:/export /mnt/x nfs4 rw 0 0
         let watch = vec!["/mnt/pool".to_string()];
         assert!(path_under_watch("/mnt/pool", &watch));
         assert!(path_under_watch("/mnt/pool/downloads", &watch));
-        assert!(!path_under_watch("/mnt/poolx", &watch)); // not a path boundary
+        assert!(!path_under_watch("/mnt/poolx", &watch));
         assert!(!path_under_watch("/srv/other", &watch));
         assert!(
             path_under_watch("/anything", &[]),
@@ -1866,26 +1474,20 @@ new:/export /mnt/x nfs4 rw 0 0
                 layers: 1,
             },
         ];
-        // Longest covering mount for this source is /mnt/pool/data (stale).
         assert_eq!(
             host_source_healthy("/mnt/pool/data/media", &mounts),
             Some(false)
         );
-        // Covered only by /mnt/pool (ok).
         assert_eq!(
             host_source_healthy("/mnt/pool/downloads", &mounts),
             Some(true)
         );
-        // Not an nfs mount: another backend owns it, so no verdict.
         assert_eq!(host_source_healthy("/srv/elsewhere", &mounts), None);
         assert_eq!(host_source_healthy("/mnt/poolx/data", &mounts), None);
     }
 
     #[test]
     fn recover_result_serializes_nested_consumers() {
-        // The consumer machinery + its serde round-trip live in the shared
-        // `mount_recover` module now; nfs only verifies RecoverResult carries the
-        // `consumers` field through serde (and omits it when None).
         let r = RecoverResult {
             consumers: Some(mount_recover::ConsumerRecoverResult::default()),
             ..Default::default()
@@ -1894,10 +1496,6 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(s.contains("consumers"));
         let back: RecoverResult = serde_json::from_str(&s).unwrap();
         assert!(back.consumers.is_some());
-
-        // Omitted entirely when None.
-        let empty = serde_json::to_string(&RecoverResult::default()).unwrap();
-        assert!(!empty.contains("consumers"));
     }
 
     #[test]
@@ -1910,9 +1508,6 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(s.contains("device busy"));
     }
 
-    // `mount_all` shells out to the real `mount` binary; on a dev box without
-    // privileges it exits non-zero, exercising the MountAll error branch.
-    // On CI/macOS `mount -a` may differ, so accept either Ok or MountAll.
     #[tokio::test]
     async fn mount_all_returns_a_result() {
         match mount_all().await {
@@ -1921,8 +1516,6 @@ new:/export /mnt/x nfs4 rw 0 0
             Err(other) => panic!("unexpected error variant: {other}"),
         }
     }
-
-    // ── nfs option grammar (Phase 2 mount contract) ───────────────────────────
 
     fn nfs_mount_spec(source: &str, options: Option<&str>) -> MountSpec {
         MountSpec {
@@ -1961,7 +1554,6 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(parse_nfs_options(Some("rsize=1024")).is_err());
         assert!(parse_nfs_options(Some("wsize=33554432")).is_err());
         assert!(parse_nfs_options(Some("timeo=notanumber")).is_err());
-        // Value-less option that requires a value, and vice-versa.
         assert!(parse_nfs_options(Some("vers")).is_err());
         assert!(parse_nfs_options(Some("hard=1")).is_err());
     }
@@ -1995,8 +1587,6 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(netdev);
         assert_eq!(extra, vec!["nofail".to_string(), "nconnect=4".to_string()]);
     }
-
-    // ── nfs safety floor (moved from core autofs::enforce_nfs_safe_options) ──
 
     fn render_raw(raw: &str) -> String {
         render_nfs_options(&parse_nfs_options(Some(raw)).unwrap())
@@ -2036,7 +1626,7 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(!out.contains("timeo=50"));
         assert!(set.contains("nconnect=4"));
         assert!(set.contains("retrans=2"));
-        assert_eq!(out.matches("soft").count(), 2); // "soft" + "softreval"
+        assert_eq!(out.matches("soft").count(), 2);
     }
 
     #[test]
@@ -2071,8 +1661,6 @@ new:/export /mnt/x nfs4 rw 0 0
         assert!(backend.validate_spec(&spec).await.is_err());
     }
 
-    // The freyr example: this exact spec must validate, normalize to a single
-    // source with no failover, and render back to the canonical option string.
     #[tokio::test]
     async fn validate_and_render_round_trips_freyr_example() {
         let backend = NfsBackend::default();
